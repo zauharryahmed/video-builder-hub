@@ -1,0 +1,6 @@
+{
+  "name": "StoryFrame Studio",
+  "description": "Multi-Page Video & Comic Builder with per-account Gemini API runner, preset watermark profiles, and 9:16 preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
