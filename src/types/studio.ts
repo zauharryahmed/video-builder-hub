@@ -97,9 +97,8 @@ export interface MediaAssetState {
 }
 
 export interface PresetMediaState {
-  sceneImages: Record<number, MediaAssetState>;
+  sceneVectorFrames: Record<number, string>;
   sceneAudios: Record<number, MediaAssetState>;
-  comicPanels: Record<number, MediaAssetState>;
   renderedVideo: {
     status: MediaJobStatus;
     objectUrl: string | null;

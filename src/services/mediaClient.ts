@@ -66,7 +66,6 @@ async function throwMediaApiError(res: Response): Promise<never> {
         message = `HTTP ${res.status}: ${rawText.slice(0, 400)}`;
       }
     } catch {
-      // Non-JSON response (e.g., Vercel FUNCTION_INVOCATION_FAILED plain text or HTML)
       message = `HTTP ${res.status}: ${rawText.slice(0, 400)}`;
     }
   }
@@ -92,37 +91,6 @@ async function throwMediaApiError(res: Response): Promise<never> {
     upstreamStatus,
     upstreamCode,
   });
-}
-
-export async function generatePresetImageBlobUrl(params: {
-  apiKey: string;
-  prompt: string;
-  aspectRatio: '9:16' | '4:5';
-  model: string;
-}): Promise<string> {
-  if (!params.apiKey.trim()) {
-    throw new GeminiAuthError('No Gemini API key is configured for this Google account.');
-  }
-
-  const res = await fetch('/api/media/generate-image', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-gemini-api-key': params.apiKey.trim(),
-    },
-    body: JSON.stringify({
-      prompt: params.prompt,
-      aspectRatio: params.aspectRatio,
-      model: params.model,
-    }),
-  });
-
-  if (!res.ok) {
-    await throwMediaApiError(res);
-  }
-
-  const blob = await res.blob();
-  return URL.createObjectURL(blob);
 }
 
 export async function generateSceneTtsBlobUrl(params: {

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Code2, FileText, Play } from 'lucide-react';
+import { Code2, FileText } from 'lucide-react';
 import type { RunnerStepNumber, SceneBreakdown, StoryDraft } from '../types/studio';
 import { CopyButton } from './CopyButton';
 
@@ -7,14 +7,12 @@ interface StepOutputsProps {
   draft: StoryDraft;
   activeTab: RunnerStepNumber;
   onSelectTab: (step: RunnerStepNumber) => void;
-  onPreviewScene: (sceneNumber: number) => void;
 }
 
 export function StepOutputs({
   draft,
   activeTab,
   onSelectTab,
-  onPreviewScene,
 }: StepOutputsProps) {
   const [showRawJson, setShowRawJson] = useState(false);
 
@@ -73,7 +71,6 @@ export function StepOutputs({
             scenes={draft.step2}
             emptyMessage="Run Step 2 after Step 1 completes to generate Scenes 1–8."
             showRawJson={showRawJson}
-            onPreviewScene={onPreviewScene}
           />
         )}
         {activeTab === 3 && (
@@ -82,7 +79,6 @@ export function StepOutputs({
             scenes={draft.step3}
             emptyMessage="Run Step 3 after Step 2 completes to generate Scenes 9–16."
             showRawJson={showRawJson}
-            onPreviewScene={onPreviewScene}
             fullExportPayload={allScenes.length > 0 ? allScenes : undefined}
           />
         )}
@@ -240,14 +236,12 @@ function ScenesListView({
   scenes,
   emptyMessage,
   showRawJson,
-  onPreviewScene,
   fullExportPayload,
 }: {
   title: string;
   scenes: SceneBreakdown[] | null;
   emptyMessage: string;
   showRawJson: boolean;
-  onPreviewScene: (sceneNumber: number) => void;
   fullExportPayload?: SceneBreakdown[];
 }) {
   if (!scenes || scenes.length === 0) {
@@ -315,14 +309,6 @@ function ScenesListView({
                 </span>
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => onPreviewScene(scene.sceneNumber)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-300 bg-blue-500/10 border border-blue-500/30 rounded-md hover:bg-blue-500/20 cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <Play className="w-3 h-3" />
-                  <span>Preview</span>
-                </button>
                 <CopyButton text={JSON.stringify(scene, null, 2)} label="Copy Scene JSON" />
               </div>
             </div>

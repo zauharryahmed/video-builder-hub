@@ -2,12 +2,13 @@ import type { PageProfile } from '../types/studio';
 
 export type VideoWatermarkMode = 'vertical-loop' | 'static-corner' | 'none';
 export type ComicWatermarkMode = 'diagonal-center' | 'static-corner' | 'none';
+export type FrameRenderMode = 'canvas-vector-2d' | 'json-only';
 
 export interface PresetMediaRule {
   presetKey: string;
   mediaPipelineEnabled: boolean;
+  frameRenderMode: FrameRenderMode;
   styleName: string;
-  promptStyleDirective: string;
   videoAspectRatio: '9:16';
   comicAspectRatio: '4:5';
   videoResolution: {
@@ -29,7 +30,6 @@ export interface PresetMediaRule {
     position: 'lower-third';
     syncWithNarration: boolean;
   };
-  imageModel: string;
   ttsModel: string;
   ttsVoice: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
   inactiveNotice?: string;
@@ -43,9 +43,8 @@ export const PRESET_MEDIA_RULES: Record<string, PresetMediaRule> = {
   'fb-hideki-takeru': {
     presetKey: 'fb-hideki-takeru',
     mediaPipelineEnabled: true,
+    frameRenderMode: 'canvas-vector-2d',
     styleName: 'Flat-Style 2D Vector Cartoon',
-    promptStyleDirective:
-      'Flat-Style 2D Vector Cartoon illustration, crisp clean vector linework, bold cel-shaded flat colors, expressive character posing, high readability vertical framing, zero photorealism, zero text overlays.',
     videoAspectRatio: '9:16',
     comicAspectRatio: '4:5',
     videoResolution: { width: 720, height: 1280 },
@@ -61,7 +60,6 @@ export const PRESET_MEDIA_RULES: Record<string, PresetMediaRule> = {
       position: 'lower-third',
       syncWithNarration: true,
     },
-    imageModel: 'gemini-3.1-flash-lite-image',
     ttsModel: 'gemini-3.8-flash-lite-tts',
     ttsVoice: 'Kore',
   },
@@ -91,8 +89,8 @@ export function getPresetMediaRule(profile: PageProfile): PresetMediaRule {
   return {
     presetKey: profile.id,
     mediaPipelineEnabled: false,
+    frameRenderMode: 'json-only',
     styleName: profile.visualStyle,
-    promptStyleDirective: `${profile.visualStyle} style, clean composition.`,
     videoAspectRatio: '9:16',
     comicAspectRatio: '4:5',
     videoResolution: { width: 720, height: 1280 },
@@ -112,9 +110,8 @@ export function getPresetMediaRule(profile: PageProfile): PresetMediaRule {
       position: 'lower-third',
       syncWithNarration: true,
     },
-    imageModel: 'gemini-3.1-flash-lite-image',
     ttsModel: 'gemini-3.8-flash-lite-tts',
     ttsVoice: 'Kore',
-    inactiveNotice: `Preset "${profile.name}" uses its own modular rule slot (${profile.visualStyle} · ${profile.watermarkText} @ ${profile.watermarkOpacity}%). Automated image & video rendering is currently enabled specifically for FB HIDEKI TAKERU; use Steps 1–4 Raw JSON and prompt exports for this preset.`,
+    inactiveNotice: `Preset "${profile.name}" uses its own modular rule slot (${profile.visualStyle} · ${profile.watermarkText} @ ${profile.watermarkOpacity}%). Automated local 2D vector compilation is currently enabled specifically for FB HIDEKI TAKERU; use Steps 1–4 Raw JSON and prompt exports for this preset.`,
   };
 }
