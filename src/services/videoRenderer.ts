@@ -1,63 +1,6 @@
 import type { PresetMediaRule } from '../config/presetMediaRules';
 import type { ComicPanel, MediaAssetState, SceneBreakdown } from '../types/studio';
-
-interface CartoonPalette {
-  skyTop: string;
-  skyBottom: string;
-  midground: string;
-  foreground: string;
-  accent: string;
-  shirt: string;
-  skin: string;
-  hair: string;
-}
-
-const CARTOON_PALETTES: CartoonPalette[] = [
-  {
-    skyTop: '#1D4ED8',
-    skyBottom: '#60A5FA',
-    midground: '#1E3A8A',
-    foreground: '#0F172A',
-    accent: '#FACC15',
-    shirt: '#EF4444',
-    skin: '#FDBA74',
-    hair: '#1E293B',
-  },
-  {
-    skyTop: '#0F766E',
-    skyBottom: '#2DD4BF',
-    midground: '#115E59',
-    foreground: '#134E4A',
-    accent: '#FDE047',
-    shirt: '#3B82F6',
-    skin: '#FED7AA',
-    hair: '#0F172A',
-  },
-  {
-    skyTop: '#7C2D12',
-    skyBottom: '#FB923C',
-    midground: '#431407',
-    foreground: '#1C1917',
-    accent: '#38BDF8',
-    shirt: '#F59E0B',
-    skin: '#FDBA74',
-    hair: '#292524',
-  },
-  {
-    skyTop: '#1E1B4B',
-    skyBottom: '#4338CA',
-    midground: '#312E81',
-    foreground: '#0F172A',
-    accent: '#F43F5E',
-    shirt: '#10B981',
-    skin: '#FED7AA',
-    hair: '#111827',
-  },
-];
-
-function getPaletteForIndex(index: number): CartoonPalette {
-  return CARTOON_PALETTES[Math.abs(index) % CARTOON_PALETTES.length];
-}
+import { renderSceneVectorComposition } from './vectorSceneEngine';
 
 function wrapLines(
   ctx: CanvasRenderingContext2D,
@@ -83,7 +26,7 @@ function wrapLines(
 
 /**
  * Draws a Flat-Style 2D Vector Cartoon scene directly onto a 2D Canvas.
- * Supports subtle parallax pan/zoom/drift via `segProgress` (0..1).
+ * Clean vector artwork only — zero prompt/debug text overlays.
  */
 export function drawVectorCartoonSceneFrame(params: {
   ctx: CanvasRenderingContext2D;
@@ -92,202 +35,18 @@ export function drawVectorCartoonSceneFrame(params: {
   width: number;
   height: number;
   segProgress: number;
+  elapsedSeconds?: number;
   storyTitle?: string;
 }): void {
-  const { ctx, scene, width: w, height: h, segProgress, storyTitle } = params;
-  const palette = getPaletteForIndex(scene.sceneNumber - 1);
-
-  const zoom = 1 + segProgress * 0.04;
-  const panX = (segProgress - 0.5) * 18;
-  const bobY = Math.sin(segProgress * Math.PI * 2) * 5;
-
-  // 1. Flat vector gradient sky
-  const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
-  skyGrad.addColorStop(0, palette.skyTop);
-  skyGrad.addColorStop(0.68, palette.skyBottom);
-  skyGrad.addColorStop(1, '#0F172A');
-  ctx.fillStyle = skyGrad;
-  ctx.fillRect(0, 0, w, h);
-
-  ctx.save();
-  ctx.translate(w / 2 + panX * 0.4, h / 2);
-  ctx.scale(zoom, zoom);
-  ctx.translate(-w / 2, -h / 2);
-
-  // 2. Flat cartoon sun / moon disc + crisp cel-shaded clouds
-  ctx.fillStyle = palette.accent;
-  ctx.strokeStyle = '#0F172A';
-  ctx.lineWidth = 5;
-  ctx.beginPath();
-  ctx.arc(w * 0.78, h * 0.2, 58, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
-
-  // Flat geometric vector cloud silhouettes
-  const cloudPositions = [
-    { x: w * 0.16, y: h * 0.18, s: 1 },
-    { x: w * 0.62, y: h * 0.29, s: 0.78 },
-  ];
-  for (const cp of cloudPositions) {
-    ctx.save();
-    ctx.translate(cp.x - panX * 0.3, cp.y);
-    ctx.scale(cp.s, cp.s);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-    ctx.strokeStyle = '#0F172A';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.roundRect(-65, -18, 130, 36, 18);
-    ctx.fill();
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(-22, -16, 26, Math.PI, 0);
-    ctx.arc(16, -20, 30, Math.PI, 0);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  // 3. Midground flat vector city / landscape skyline with crisp 2D outlines
-  ctx.fillStyle = palette.midground;
-  ctx.strokeStyle = '#0F172A';
-  ctx.lineWidth = 5;
-  const horizonY = h * 0.57;
-  const buildings = [
-    { x: -20, bw: 130, bh: 210 },
-    { x: 100, bw: 115, bh: 270 },
-    { x: 205, bw: 140, bh: 185 },
-    { x: 335, bw: 135, bh: 295 },
-    { x: 460, bw: 120, bh: 225 },
-    { x: 570, bw: 170, bh: 255 },
-  ];
-  for (const b of buildings) {
-    ctx.fillRect(b.x, horizonY - b.bh, b.bw, b.bh + 80);
-    ctx.strokeRect(b.x, horizonY - b.bh, b.bw, b.bh + 80);
-    // Flat vector window grid
-    ctx.fillStyle = 'rgba(253, 224, 71, 0.45)';
-    for (let wy = horizonY - b.bh + 24; wy < horizonY - 30; wy += 42) {
-      for (let wx = b.x + 20; wx < b.x + b.bw - 32; wx += 36) {
-        ctx.fillRect(wx, wy, 18, 24);
-      }
-    }
-    ctx.fillStyle = palette.midground;
-  }
-
-  // 4. Foreground flat stage ground
-  ctx.fillStyle = palette.foreground;
-  ctx.fillRect(-40, horizonY, w + 80, h - horizonY + 80);
-  ctx.strokeStyle = '#0F172A';
-  ctx.lineWidth = 6;
-  ctx.beginPath();
-  ctx.moveTo(-40, horizonY);
-  ctx.lineTo(w + 40, horizonY);
-  ctx.stroke();
-
-  // 5. Expressive Flat-Style 2D Vector Cartoon Character bust/figure
-  const charX = w * 0.5 + panX * 0.55;
-  const charY = h * 0.58 + bobY;
-  ctx.save();
-  ctx.translate(charX, charY);
-  ctx.strokeStyle = '#0F172A';
-  ctx.lineWidth = 6;
-
-  // Shoulders / torso
-  ctx.fillStyle = palette.shirt;
-  ctx.beginPath();
-  ctx.roundRect(-105, 16, 210, 175, 52);
-  ctx.fill();
-  ctx.stroke();
-
-  // Flat cel-shaded jacket lapel / collar highlight
-  ctx.fillStyle = '#FFFFFF';
-  ctx.beginPath();
-  ctx.moveTo(-36, 16);
-  ctx.lineTo(0, 68);
-  ctx.lineTo(36, 16);
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-
-  // Neck
-  ctx.fillStyle = palette.skin;
-  ctx.fillRect(-24, -18, 48, 44);
-  ctx.strokeRect(-24, -18, 48, 44);
-
-  // Cartoon head
-  ctx.fillStyle = palette.skin;
-  ctx.beginPath();
-  ctx.arc(0, -82, 72, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
-
-  // Stylized flat vector hair cap
-  ctx.fillStyle = palette.hair;
-  ctx.beginPath();
-  ctx.arc(0, -96, 74, Math.PI * 0.96, Math.PI * 2.04);
-  ctx.lineTo(54, -84);
-  ctx.lineTo(14, -106);
-  ctx.lineTo(-22, -88);
-  ctx.lineTo(-68, -90);
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-
-  // Expressive eyes & mouth (alternates expression per scene)
-  ctx.fillStyle = '#0F172A';
-  const lookOffset = scene.sceneNumber % 2 === 0 ? 4 : -4;
-  ctx.beginPath();
-  ctx.arc(-24 + lookOffset, -76, 8, 0, Math.PI * 2);
-  ctx.arc(24 + lookOffset, -76, 8, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Brows
-  ctx.lineWidth = 5;
-  ctx.beginPath();
-  ctx.moveTo(-38, -96);
-  ctx.lineTo(-10, scene.sceneNumber % 3 === 0 ? -92 : -100);
-  ctx.moveTo(10, scene.sceneNumber % 3 === 0 ? -92 : -100);
-  ctx.lineTo(38, -96);
-  ctx.stroke();
-
-  // Mouth
-  ctx.beginPath();
-  if (scene.sceneNumber % 3 === 1) {
-    ctx.arc(0, -48, 16, 0.1 * Math.PI, 0.9 * Math.PI);
-  } else if (scene.sceneNumber % 3 === 2) {
-    ctx.ellipse(0, -46, 12, 10, 0, 0, Math.PI * 2);
-  } else {
-    ctx.moveTo(-16, -46);
-    ctx.lineTo(16, -48);
-  }
-  ctx.stroke();
-
-  ctx.restore();
-  ctx.restore();
-
-  // 6. Top Scene Visual Beat Banner (clean cartoon title card)
-  ctx.save();
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.roundRect(36, 44, w - 72, 148, 18);
-  ctx.fill();
-  ctx.stroke();
-
-  ctx.fillStyle = palette.accent;
-  ctx.font = '700 20px "JetBrains Mono", monospace';
-  ctx.textAlign = 'left';
-  const headerLabel = storyTitle
-    ? `SCENE ${scene.sceneNumber} · ${storyTitle.slice(0, 28)}`
-    : `SCENE ${scene.sceneNumber} · ${scene.durationSeconds}S`;
-  ctx.fillText(headerLabel.toUpperCase(), 60, 82);
-
-  ctx.fillStyle = '#F8FAFC';
-  ctx.font = '600 23px "Plus Jakarta Sans", sans-serif';
-  const actionLines = wrapLines(ctx, scene.visualAction, w - 120).slice(0, 3);
-  actionLines.forEach((line, idx) => {
-    ctx.fillText(line, 60, 118 + idx * 30);
+  renderSceneVectorComposition({
+    ctx: params.ctx,
+    scene: params.scene,
+    rule: params.rule,
+    width: params.width,
+    height: params.height,
+    segProgress: params.segProgress,
+    elapsedSeconds: params.elapsedSeconds,
   });
-  ctx.restore();
 }
 
 function drawLowerThirdSubtitle(
@@ -304,28 +63,34 @@ function drawLowerThirdSubtitle(
 
   const maxBoxWidth = w - 88;
   const lines = wrapLines(ctx, text, maxBoxWidth - 48).slice(0, 3);
+  if (lines.length === 0) {
+    ctx.restore();
+    return;
+  }
   const lineHeight = 40;
-  const boxHeight = lines.length * lineHeight + 34;
+  const padY = 18;
+  const boxHeight = lines.length * lineHeight + padY * 2;
   const boxWidth = Math.min(
     maxBoxWidth,
     Math.max(...lines.map((l) => ctx.measureText(l).width)) + 56
   );
 
   const boxX = (w - boxWidth) / 2;
-  const boxY = h - 190 - boxHeight / 2;
+  const maxSafeBottom = h - 76;
+  const boxY = Math.min(maxSafeBottom - boxHeight, h - 185 - boxHeight / 2);
 
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+  ctx.fillStyle = 'rgba(9, 13, 24, 0.88)';
   ctx.beginPath();
   ctx.roundRect(boxX, boxY, boxWidth, boxHeight, 16);
   ctx.fill();
 
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+  ctx.lineWidth = 2.5;
   ctx.stroke();
 
   ctx.fillStyle = '#FFFFFF';
   lines.forEach((line, idx) => {
-    const lineY = boxY + 28 + idx * lineHeight + 8;
+    const lineY = boxY + padY + lineHeight * (idx + 0.5);
     ctx.fillText(line, w / 2, lineY);
   });
   ctx.restore();
@@ -396,7 +161,8 @@ export async function renderVectorSceneFrameBlobUrl(params: {
     rule,
     width: 720,
     height: 1280,
-    segProgress: 0.35,
+    segProgress: 0.42,
+    elapsedSeconds: scene.sceneNumber * 2.5,
     storyTitle,
   });
   if (rule.subtitleRule.enabled) {
@@ -595,6 +361,7 @@ export async function renderStoryVideoBlobUrl(params: {
         width,
         height,
         segProgress,
+        elapsedSeconds: elapsedSec,
         storyTitle,
       });
 
@@ -661,7 +428,6 @@ export async function renderComicSheetBlobUrl(params: {
       visualPrompt: `Panel ${i + 1}`,
       captionOrDialogue: '',
     };
-    const palette = getPaletteForIndex(i);
     const col = i % cols;
     const row = Math.floor(i / cols);
     const x = padding + col * (cellW + gap);
@@ -672,47 +438,42 @@ export async function renderComicSheetBlobUrl(params: {
     ctx.roundRect(x, y, cellW, cellH, 12);
     ctx.clip();
 
-    // Flat-style 2D cartoon panel backdrop
-    const grad = ctx.createLinearGradient(x, y, x, y + cellH);
-    grad.addColorStop(0, palette.skyTop);
-    grad.addColorStop(0.7, palette.skyBottom);
-    grad.addColorStop(1, palette.foreground);
-    ctx.fillStyle = grad;
-    ctx.fillRect(x, y, cellW, cellH);
+    // Render scene-aware 2D vector composition scaled into the comic panel viewport
+    const scale = cellW / 720;
+    const syntheticScene: SceneBreakdown = {
+      sceneNumber: panel.panelNumber,
+      durationSeconds: 4,
+      visualAction: panel.visualPrompt,
+      characterBibleRef: panel.visualPrompt,
+      voiceBibleRef: '',
+      cameraMotion: i % 3 === 1 ? 'close-up' : i % 3 === 2 ? 'low-angle dynamic' : 'wide room',
+      parallaxCue: '',
+      bgmCue: '',
+      sfxCue: '',
+      narration: panel.captionOrDialogue,
+      subtitles: panel.captionOrDialogue,
+    };
 
-    // Simple vector horizon + character silhouette inside panel
-    ctx.fillStyle = palette.midground;
-    ctx.fillRect(x, y + cellH * 0.56, cellW, cellH * 0.44);
-    ctx.strokeStyle = '#0F172A';
-    ctx.lineWidth = 4;
-
-    const cx = x + cellW * 0.5;
-    const cy = y + cellH * 0.54;
-    ctx.fillStyle = palette.shirt;
-    ctx.beginPath();
-    ctx.roundRect(cx - 54, cy + 8, 108, 92, 24);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = palette.skin;
-    ctx.beginPath();
-    ctx.arc(cx, cy - 32, 38, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = palette.hair;
-    ctx.beginPath();
-    ctx.arc(cx, cy - 40, 39, Math.PI, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+    ctx.save();
+    ctx.translate(x, y - 240 * scale);
+    ctx.scale(scale, scale);
+    renderSceneVectorComposition({
+      ctx,
+      scene: syntheticScene,
+      rule,
+      width: 720,
+      height: 1280,
+      segProgress: 0.35,
+    });
+    ctx.restore();
 
     // Panel badge
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
-    ctx.fillRect(x + 12, y + 12, 58, 28);
-    ctx.fillStyle = palette.accent;
-    ctx.font = '700 16px "JetBrains Mono", monospace';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+    ctx.fillRect(x + 12, y + 12, 54, 26);
+    ctx.fillStyle = '#FACC15';
+    ctx.font = '700 15px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
-    ctx.fillText(`P${panel.panelNumber}`, x + 41, y + 31);
+    ctx.fillText(`P${panel.panelNumber}`, x + 39, y + 30);
 
     // Speech / caption banner
     if (panel.captionOrDialogue) {
