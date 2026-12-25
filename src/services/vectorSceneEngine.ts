@@ -1,5 +1,5 @@
 import type { PresetMediaRule } from '../config/presetMediaRules';
-import type { SceneBreakdown } from '../types/studio';
+import type { CharacterProfile, SceneBreakdown } from '../types/studio';
 
 export type CameraShot = 'wide-perspective' | 'low-angle-action' | 'dramatic-closeup';
 
@@ -17,6 +17,8 @@ export type CharacterPose =
   | 'closeup-expressive'
   | 'duo-conversation';
 
+export type HairStyle = 'spiky' | 'bob' | 'parted' | 'curly' | 'ponytail';
+
 export interface SceneMotifs {
   magicGlow: boolean;
   boxesMoving: boolean;
@@ -25,6 +27,7 @@ export interface SceneMotifs {
   dialogueReaction: boolean;
   exteriorStreet: boolean;
   interiorRoom: boolean;
+  crowdPresent: boolean;
 }
 
 export interface MoodPalette {
@@ -55,10 +58,22 @@ export interface CharacterLook {
   shirt: string;
   skin: string;
   hair: string;
+  hairStyle: HairStyle;
   pants: string;
   hasGlasses: boolean;
   hasCap: boolean;
+  capColor: string;
   hasBackpackOrStrap: boolean;
+  heightScale: number;
+  shoulderScale: number;
+}
+
+export interface VectorCharacterTrait {
+  key: string;
+  id: string;
+  name: string;
+  role: string;
+  look: CharacterLook;
 }
 
 export interface SceneCompositionPlan {
@@ -68,8 +83,7 @@ export interface SceneCompositionPlan {
   pose: CharacterPose;
   characterSide: -1 | 0 | 1;
   expression: 'curious' | 'amazed' | 'alert' | 'determined' | 'smiling';
-  characterLook: CharacterLook;
-  companionLook: CharacterLook;
+  cast: VectorCharacterTrait[];
   vanishingXRatio: number;
   horizonRatio: number;
   cameraTiltRad: number;
@@ -207,6 +221,31 @@ const MOOD_PALETTES: Record<MoodTheme, MoodPalette> = {
   },
 };
 
+const JACKET_SWATCHES: Array<{ main: string; shade: string; cap: string }> = [
+  { main: '#EF4444', shade: '#B91C1C', cap: '#FACC15' },
+  { main: '#3B82F6', shade: '#1D4ED8', cap: '#38BDF8' },
+  { main: '#10B981', shade: '#047857', cap: '#FDE047' },
+  { main: '#F59E0B', shade: '#B45309', cap: '#0EA5E9' },
+  { main: '#8B5CF6', shade: '#6D28D9', cap: '#F472B6' },
+  { main: '#EC4899', shade: '#BE185D', cap: '#A78BFA' },
+  { main: '#06B6D4', shade: '#0E7490', cap: '#FBBF24' },
+  { main: '#334155', shade: '#1E293B', cap: '#FB923C' },
+];
+
+const HAIR_SWATCHES = ['#1E293B', '#5C3A21', '#0F172A', '#C2410C', '#D97706', '#64748B', '#4C1D95'];
+const SKIN_SWATCHES = ['#FDBA74', '#FED7AA', '#E5A97C', '#D99364', '#F6C6A4'];
+const PANTS_SWATCHES = ['#1E293B', '#0F172A', '#312E81', '#1F2937', '#3F3F46'];
+const HAIR_STYLES: HairStyle[] = ['spiky', 'bob', 'parted', 'curly', 'ponytail'];
+
+function hashString(input: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
 }
@@ -225,11 +264,19 @@ function hasCue(haystack: string, pattern: RegExp): boolean {
   return pattern.test(haystack);
 }
 
-function inferCharacterLook(refText: string, sceneNumber: number): CharacterLook {
-  const t = refText.toLowerCase();
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-  let jacket = '#EF4444';
-  let jacketShade = '#B91C1C';
+function deriveCharacterLook(seedText: string, descriptorText: string): CharacterLook {
+  const hash = hashString(seedText);
+  const t = descriptorText.toLowerCase();
+
+  const swatch = JACKET_SWATCHES[hash % JACKET_SWATCHES.length];
+  let jacket = swatch.main;
+  let jacketShade = swatch.shade;
+  let capColor = swatch.cap;
+
   if (hasCue(t, /blue|navy|denim|cobalt|cyan/)) {
     jacket = '#3B82F6';
     jacketShade = '#1D4ED8';
@@ -242,34 +289,181 @@ function inferCharacterLook(refText: string, sceneNumber: number): CharacterLook
   } else if (hasCue(t, /purple|violet|lavender|indigo/)) {
     jacket = '#8B5CF6';
     jacketShade = '#6D28D9';
+  } else if (hasCue(t, /pink|rose|magenta/)) {
+    jacket = '#EC4899';
+    jacketShade = '#BE185D';
+  } else if (hasCue(t, /red|crimson|scarlet/)) {
+    jacket = '#EF4444';
+    jacketShade = '#B91C1C';
   } else if (hasCue(t, /black|dark|charcoal|leather|trench/)) {
     jacket = '#334155';
     jacketShade = '#1E293B';
-  } else if (sceneNumber % 4 === 2) {
-    jacket = '#2563EB';
-    jacketShade = '#1E40AF';
   }
 
-  let hair = '#1E293B';
+  let hair = HAIR_SWATCHES[(hash >>> 3) % HAIR_SWATCHES.length];
   if (hasCue(t, /blonde|golden hair|yellow hair/)) hair = '#FBBF24';
   else if (hasCue(t, /brown|chestnut|brunette/)) hair = '#5C3A21';
   else if (hasCue(t, /silver|white hair|grey|gray/)) hair = '#CBD5E1';
   else if (hasCue(t, /ginger|red hair|auburn/)) hair = '#C2410C';
+  else if (hasCue(t, /black hair|jet black/)) hair = '#0F172A';
+
+  let hairStyle = HAIR_STYLES[(hash >>> 6) % HAIR_STYLES.length];
+  if (hasCue(t, /ponytail|bun|tied hair/)) hairStyle = 'ponytail';
+  else if (hasCue(t, /curly|afro|wavy/)) hairStyle = 'curly';
+  else if (hasCue(t, /bob|short hair|shoulder-length/)) hairStyle = 'bob';
+  else if (hasCue(t, /spiky|messy/)) hairStyle = 'spiky';
+
+  const skin = hasCue(t, /dark skin|deep brown/)
+    ? '#B97852'
+    : hasCue(t, /tan|warm skin|olive skin|brown skin/)
+    ? '#E5A97C'
+    : SKIN_SWATCHES[(hash >>> 9) % SKIN_SWATCHES.length];
+
+  const pants = PANTS_SWATCHES[(hash >>> 12) % PANTS_SWATCHES.length];
+  const hasGlasses = hasCue(t, /glass|spectacle|goggle/) || (hash >>> 15) % 5 === 0;
+  const hasCap = hasCue(t, /cap|hat|beanie|hood/) || (hash >>> 17) % 6 === 0;
+  const hasBackpackOrStrap =
+    hasCue(t, /bag|satchel|backpack|strap|courier|delivery/) || (hash >>> 19) % 4 === 0;
+
+  const heightScale = 0.91 + ((hash >>> 21) % 21) * 0.01; // 0.91 .. 1.11
+  const shoulderScale = 0.92 + ((hash >>> 25) % 18) * 0.01; // 0.92 .. 1.09
 
   return {
     jacket,
     jacketShade,
     shirt: '#F8FAFC',
-    skin: hasCue(t, /tan|warm skin|olive skin|brown skin/) ? '#E5A97C' : '#FDBA74',
+    skin,
     hair,
-    pants: '#1E293B',
-    hasGlasses: hasCue(t, /glass|spectacle|goggle/),
-    hasCap: hasCue(t, /cap|hat|beanie|hood/),
-    hasBackpackOrStrap: hasCue(t, /bag|satchel|backpack|strap|courier|delivery/),
+    hairStyle,
+    pants,
+    hasGlasses,
+    hasCap,
+    capColor,
+    hasBackpackOrStrap,
+    heightScale,
+    shoulderScale,
   };
 }
 
-export function analyzeSceneComposition(scene: SceneBreakdown): SceneCompositionPlan {
+/**
+ * Builds a dynamic, deterministic character registry keyed by character id/name
+ * supporting any cast size (1, 2, 4, 6+ characters) without hardcoded slots.
+ */
+export function buildCharacterRegistry(
+  characterBible?: CharacterProfile[]
+): Record<string, VectorCharacterTrait> {
+  const registry: Record<string, VectorCharacterTrait> = {};
+  if (!Array.isArray(characterBible)) return registry;
+
+  for (const profile of characterBible) {
+    const key = (profile.id || profile.name || `char-${Object.keys(registry).length}`).trim();
+    const seed = `${profile.id}|${profile.name}|${profile.role}`;
+    const desc = [
+      profile.visualDescription,
+      profile.outfit,
+      profile.colorPalette,
+      profile.lockedPromptBlock,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    registry[key] = {
+      key,
+      id: profile.id,
+      name: profile.name,
+      role: profile.role,
+      look: deriveCharacterLook(seed, desc),
+    };
+  }
+
+  return registry;
+}
+
+function matchesCharacter(text: string, profile: CharacterProfile): boolean {
+  const lower = text.toLowerCase();
+  const candidates = [profile.name, profile.id].filter((v) => v && v.trim().length >= 2);
+
+  for (const raw of candidates) {
+    const trimmed = raw.trim().toLowerCase();
+    // Match full name or first name token safely
+    if (lower.includes(trimmed)) return true;
+    const firstToken = trimmed.split(/\s+/)[0];
+    if (firstToken && firstToken.length >= 3) {
+      const rx = new RegExp(`\\b${escapeRegex(firstToken)}\\b`, 'i');
+      if (rx.test(lower)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Dynamically casts only characters actually participating in this scene.
+ * Older drafts without `characterBible` fall back seamlessly to a deterministic trait.
+ */
+export function castCharactersForScene(
+  scene: SceneBreakdown,
+  characterBible?: CharacterProfile[]
+): VectorCharacterTrait[] {
+  const registry = buildCharacterRegistry(characterBible);
+  const allEntries = Object.values(registry);
+
+  if (!Array.isArray(characterBible) || characterBible.length === 0) {
+    return [
+      {
+        key: `fallback-${scene.sceneNumber}`,
+        id: 'lead',
+        name: 'Lead',
+        role: 'protagonist',
+        look: deriveCharacterLook(
+          scene.characterBibleRef || `scene-${scene.sceneNumber}`,
+          `${scene.characterBibleRef} ${scene.visualAction}`
+        ),
+      },
+    ];
+  }
+
+  // Prefer explicit mentions in action/narration/subtitles so legacy drafts that copied
+  // the full bible into every scene's characterBibleRef don't overcrowd every shot.
+  const activeText = `${scene.visualAction} ${scene.narration} ${scene.subtitles}`;
+  const explicitMatches: VectorCharacterTrait[] = [];
+  for (const profile of characterBible) {
+    if (matchesCharacter(activeText, profile)) {
+      const trait = registry[(profile.id || profile.name).trim()];
+      if (trait && !explicitMatches.some((e) => e.key === trait.key)) {
+        explicitMatches.push(trait);
+      }
+    }
+  }
+
+  if (explicitMatches.length > 0) {
+    return explicitMatches.slice(0, 4);
+  }
+
+  // Secondary check against characterBibleRef (if shorter/scoped to this scene)
+  const refMatches: VectorCharacterTrait[] = [];
+  if (scene.characterBibleRef) {
+    for (const profile of characterBible) {
+      if (matchesCharacter(scene.characterBibleRef, profile)) {
+        const trait = registry[(profile.id || profile.name).trim()];
+        if (trait && !refMatches.some((e) => e.key === trait.key)) {
+          refMatches.push(trait);
+        }
+      }
+    }
+  }
+
+  if (refMatches.length > 0 && refMatches.length < characterBible.length) {
+    return refMatches.slice(0, 4);
+  }
+
+  // Fallback: single lead character deterministically rotated/kept anchored
+  return allEntries.slice(0, 1);
+}
+
+export function analyzeSceneComposition(
+  scene: SceneBreakdown,
+  characterBible?: CharacterProfile[]
+): SceneCompositionPlan {
   const combined = [
     scene.visualAction,
     scene.cameraMotion,
@@ -313,14 +507,22 @@ export function analyzeSceneComposition(scene: SceneBreakdown): SceneComposition
       combined,
       /room|bedroom|living|kitchen|basement|attic|hall|office|desk|table|floor|wall|couch|chair|lamp|indoor|inside|apartment/
     ),
+    crowdPresent: hasCue(
+      combined,
+      /crowd|queue|line|audience|bystander|passengers|students|neighbors|group|everyone|townspeople|shoppers/
+    ),
   };
+
+  const cast = castCharactersForScene(scene, characterBible);
 
   let camera: CameraShot;
   if (hasCue(cam, /close|tight|macro|face|portrait|zoom in on face|reaction/)) {
-    camera = 'dramatic-closeup';
+    camera = cast.length > 2 ? 'wide-perspective' : 'dramatic-closeup';
   } else if (hasCue(cam, /low angle|low-angle|tilt|dutch|upward|rush|whip|dynamic/)) {
     camera = 'low-angle-action';
   } else if (hasCue(cam, /wide|establish|pan|track|pull back|overview|corridor|street/)) {
+    camera = 'wide-perspective';
+  } else if (cast.length >= 3 || motifs.crowdPresent) {
     camera = 'wide-perspective';
   } else if (motifs.floatingAlert) {
     camera = 'low-angle-action';
@@ -362,7 +564,7 @@ export function analyzeSceneComposition(scene: SceneBreakdown): SceneComposition
     pose = 'shocked-recoil';
   } else if (motifs.boxesMoving) {
     pose = 'carrying-action';
-  } else if (motifs.dialogueReaction && scene.sceneNumber % 2 === 1) {
+  } else if (cast.length >= 2 || (motifs.dialogueReaction && scene.sceneNumber % 2 === 1)) {
     pose = 'duo-conversation';
   } else if (motifs.magicGlow || motifs.doorMap) {
     pose = 'reaching-wonder';
@@ -390,16 +592,19 @@ export function analyzeSceneComposition(scene: SceneBreakdown): SceneComposition
 
   const sideCycle: Array<-1 | 0 | 1> = [-1, 1, 0];
   const characterSide =
-    pose === 'duo-conversation' ? -1 : sideCycle[(scene.sceneNumber - 1) % sideCycle.length];
+    cast.length >= 2 ? -1 : sideCycle[(scene.sceneNumber - 1) % sideCycle.length];
 
   const vanishingXRatio = characterSide === -1 ? 0.66 : characterSide === 1 ? 0.34 : 0.5;
   const horizonRatio =
     camera === 'low-angle-action' ? 0.69 : camera === 'dramatic-closeup' ? 0.62 : 0.52;
   const cameraTiltRad =
-    camera === 'low-angle-action' ? ((scene.sceneNumber % 2 === 0 ? 1 : -1) * 3.5 * Math.PI) / 180 : 0;
+    camera === 'low-angle-action'
+      ? ((scene.sceneNumber % 2 === 0 ? 1 : -1) * 3.5 * Math.PI) / 180
+      : 0;
 
   const enterFromEdge =
     camera !== 'dramatic-closeup' &&
+    cast.length <= 2 &&
     (hasCue(combined, /enter|step|walk|arrive|rush|run|open|approach|burst/) ||
       scene.sceneNumber % 3 === 1);
 
@@ -410,22 +615,6 @@ export function analyzeSceneComposition(scene: SceneBreakdown): SceneComposition
   const zoomPullBack = hasCue(cam, /pull back|zoom out|wide reveal/);
   const panDirection: 1 | -1 = scene.sceneNumber % 2 === 0 ? -1 : 1;
 
-  const characterLook = inferCharacterLook(
-    scene.characterBibleRef || scene.visualAction,
-    scene.sceneNumber
-  );
-  const companionLook: CharacterLook = {
-    jacket: '#0EA5E9',
-    jacketShade: '#0369A1',
-    shirt: '#E2E8F0',
-    skin: '#FED7AA',
-    hair: '#334155',
-    pants: '#0F172A',
-    hasGlasses: false,
-    hasCap: false,
-    hasBackpackOrStrap: false,
-  };
-
   return {
     motifs,
     camera,
@@ -433,8 +622,7 @@ export function analyzeSceneComposition(scene: SceneBreakdown): SceneComposition
     pose,
     characterSide,
     expression,
-    characterLook,
-    companionLook,
+    cast,
     vanishingXRatio,
     horizonRatio,
     cameraTiltRad,
@@ -452,18 +640,15 @@ function computeSceneMotion(
 ): SceneMotionState {
   const t = clamp01(segProgress);
 
-  // 3-phase timeline: Enter (0..25%), Main Action (25..75%), Settle (75..100%)
   const enterP = easeOutCubic(t / 0.25);
   const actionRaw = clamp01((t - 0.25) / 0.5);
   const actionBell = Math.sin(actionRaw * Math.PI);
   const settleP = easeInOutCubic((t - 0.75) / 0.25);
 
-  // Base push-in or pull-back camera curve
   const baseZoom = plan.zoomPullBack
     ? 1.08 - easeInOutCubic(t) * 0.08
     : (plan.camera === 'dramatic-closeup' ? 1.03 : 1.0) + easeInOutCubic(t) * 0.065;
 
-  // Tension beat snap-zoom & damped micro-shake during main action onset (24%..52%)
   let snapZoom = 0;
   let shakeX = 0;
   let shakeY = 0;
@@ -477,7 +662,6 @@ function computeSceneMotion(
 
   const panX = (easeInOutCubic(t) - 0.5) * 44 * plan.panDirection;
 
-  // Character entrance from off-screen/edge during 0..25%
   const facingDir = plan.characterSide === 1 ? -1 : 1;
   const entryOffsetX = plan.enterFromEdge ? -facingDir * 170 * (1 - enterP) : 0;
   const walkAmp = plan.enterFromEdge && t < 0.28 ? 1 - t / 0.28 : 0;
@@ -487,9 +671,7 @@ function computeSceneMotion(
   const floatBob = Math.sin(elapsedSeconds * 2.6 + t * Math.PI * 2) * 12;
   const magicPulse = 1 + 0.24 * actionBell + 0.06 * Math.sin(elapsedSeconds * 5);
 
-  // Quick natural eye blink around t = 0.64..0.70
-  const blinkAmount =
-    t > 0.63 && t < 0.69 ? Math.sin(((t - 0.63) / 0.06) * Math.PI) : 0;
+  const blinkAmount = t > 0.63 && t < 0.69 ? Math.sin(((t - 0.63) / 0.06) * Math.PI) : 0;
 
   return {
     t,
@@ -740,6 +922,34 @@ function drawPerspectiveFloor(
   ctx.restore();
 }
 
+function drawCrowdSilhouettes(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  plan: SceneCompositionPlan,
+  motion: SceneMotionState
+) {
+  if (!plan.motifs.crowdPresent || plan.camera === 'dramatic-closeup') return;
+
+  const horizonY = h * plan.horizonRatio;
+  const positions = [0.12, 0.27, 0.74, 0.89];
+
+  ctx.save();
+  ctx.fillStyle = plan.mood.wallShade;
+  ctx.globalAlpha = 0.68;
+  for (let i = 0; i < positions.length; i++) {
+    const x = w * positions[i] - motion.panX * 0.32;
+    const y = horizonY + 46 + (i % 2) * 14;
+    ctx.beginPath();
+    ctx.arc(x, y - 56, 20, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.roundRect(x - 24, y - 34, 48, 72, 16);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
 function drawCardboardBox(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -908,7 +1118,7 @@ function drawStorytellingProps(
 
   if (motifs.boxesMoving) {
     const baseY = horizonY + 42;
-    const stackX = (camera === 'dramatic-closeup' ? w * 0.8 : propSideX);
+    const stackX = camera === 'dramatic-closeup' ? w * 0.8 : propSideX;
     drawCardboardBox(ctx, stackX, baseY, 108 * propPop, 84 * propPop, 0, mood, false);
     drawCardboardBox(
       ctx,
@@ -928,8 +1138,18 @@ function drawStorytellingProps(
   if (motifs.floatingAlert) {
     const floatLift = 22 * motion.actionBell;
     const floatProps = [
-      { x: w * 0.2 - midPanX, y: horizonY - 170 - floatLift + motion.floatBob, size: 42, tilt: -0.22 },
-      { x: w * 0.8 - midPanX, y: horizonY - 210 - floatLift - motion.floatBob * 0.8, size: 36, tilt: 0.28 },
+      {
+        x: w * 0.2 - midPanX,
+        y: horizonY - 170 - floatLift + motion.floatBob,
+        size: 42,
+        tilt: -0.22,
+      },
+      {
+        x: w * 0.8 - midPanX,
+        y: horizonY - 210 - floatLift - motion.floatBob * 0.8,
+        size: 36,
+        tilt: 0.28,
+      },
     ];
     for (const fp of floatProps) {
       ctx.fillStyle = mood.shadow;
@@ -963,7 +1183,7 @@ function drawStorytellingProps(
   }
 
   if (motifs.magicGlow) {
-    const orbX = (characterSide === 0 ? w * 0.72 : propSideX);
+    const orbX = characterSide === 0 ? w * 0.72 : propSideX;
     const orbY =
       (camera === 'dramatic-closeup' ? h * 0.55 : horizonY - 95) + motion.floatBob * 0.75;
 
@@ -1016,7 +1236,13 @@ function drawStorytellingProps(
     ctx.restore();
   }
 
-  if (!motifs.boxesMoving && !motifs.doorMap && !motifs.magicGlow && camera !== 'dramatic-closeup') {
+  if (
+    !motifs.boxesMoving &&
+    !motifs.doorMap &&
+    !motifs.magicGlow &&
+    plan.cast.length < 3 &&
+    camera !== 'dramatic-closeup'
+  ) {
     const tableX = propSideX;
     const tableY = horizonY + 12;
     ctx.save();
@@ -1069,6 +1295,15 @@ function drawModularHead(
   ctx.fill();
   ctx.stroke();
 
+  // Optional ponytail back volume
+  if (look.hairStyle === 'ponytail') {
+    ctx.fillStyle = look.hair;
+    ctx.beginPath();
+    ctx.ellipse(-facingDir * 60, -76, 18, 34, facingDir * 0.35, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
   // Head
   ctx.fillStyle = look.skin;
   ctx.beginPath();
@@ -1082,27 +1317,54 @@ function drawModularHead(
   ctx.globalAlpha = mood.rimAlpha;
   ctx.lineWidth = 4;
   ctx.beginPath();
-  ctx.arc(0, -72, 53, facingDir === 1 ? -0.45 : Math.PI - 0.5, facingDir === 1 ? 0.65 : Math.PI + 0.55);
+  ctx.arc(
+    0,
+    -72,
+    53,
+    facingDir === 1 ? -0.45 : Math.PI - 0.5,
+    facingDir === 1 ? 0.65 : Math.PI + 0.55
+  );
   ctx.stroke();
   ctx.restore();
 
-  // Hair module
+  // Distinct hair style module per registry hash/trait
   ctx.fillStyle = look.hair;
   ctx.strokeStyle = mood.outline;
   ctx.lineWidth = 5;
   ctx.beginPath();
-  ctx.arc(0, -86, 61, Math.PI * 0.94, Math.PI * 2.06);
-  ctx.lineTo(54, -74);
-  ctx.lineTo(24 * facingDir, -98);
-  ctx.lineTo(2, -78);
-  ctx.lineTo(-24 * facingDir, -96);
-  ctx.lineTo(-56, -74);
-  ctx.closePath();
+  if (look.hairStyle === 'bob') {
+    ctx.arc(0, -82, 62, Math.PI * 0.88, Math.PI * 2.12);
+    ctx.lineTo(58, -42);
+    ctx.lineTo(38, -78);
+    ctx.lineTo(-38, -78);
+    ctx.lineTo(-58, -42);
+    ctx.closePath();
+  } else if (look.hairStyle === 'curly') {
+    ctx.arc(-34, -104, 24, 0, Math.PI * 2);
+    ctx.arc(0, -116, 28, 0, Math.PI * 2);
+    ctx.arc(34, -104, 24, 0, Math.PI * 2);
+    ctx.arc(-50, -80, 18, 0, Math.PI * 2);
+    ctx.arc(50, -80, 18, 0, Math.PI * 2);
+  } else if (look.hairStyle === 'parted') {
+    ctx.arc(0, -86, 61, Math.PI * 0.96, Math.PI * 2.04);
+    ctx.lineTo(56, -72);
+    ctx.quadraticCurveTo(10 * facingDir, -98, -56, -68);
+    ctx.closePath();
+  } else {
+    // spiky or ponytail crown
+    ctx.arc(0, -86, 61, Math.PI * 0.94, Math.PI * 2.06);
+    ctx.lineTo(54, -74);
+    ctx.lineTo(24 * facingDir, -98);
+    ctx.lineTo(2, -78);
+    ctx.lineTo(-24 * facingDir, -96);
+    ctx.lineTo(-56, -74);
+    ctx.closePath();
+  }
   ctx.fill();
   ctx.stroke();
 
   if (look.hasCap) {
-    ctx.fillStyle = mood.propAccent;
+    ctx.fillStyle = look.capColor;
     ctx.beginPath();
     ctx.arc(0, -98, 56, Math.PI, Math.PI * 2);
     ctx.lineTo(74 * facingDir, -96);
@@ -1193,99 +1455,68 @@ function drawModularHead(
   }
 }
 
-function drawModularCharacterRig(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  plan: SceneCompositionPlan,
-  motion: SceneMotionState
-) {
-  const { pose, mood, characterLook, companionLook, characterSide, camera, expression } = plan;
-  const horizonY = h * plan.horizonRatio;
-  const charPanX = motion.panX * 0.72;
-  const facingDir: 1 | -1 = characterSide === 1 ? -1 : 1;
-
-  // Companion silhouette in two-shot / dialogue compositions
-  if (pose === 'duo-conversation') {
-    const compX = w * 0.72 - charPanX * 0.5;
-    const compY = horizonY + 128 + motion.breatheY * 0.5;
-    ctx.save();
-    ctx.translate(compX, compY);
-    ctx.scale(0.86, 0.86);
-    ctx.fillStyle = mood.shadow;
-    ctx.beginPath();
-    ctx.ellipse(0, 146, 70, 14, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.strokeStyle = mood.outline;
-    ctx.lineWidth = 5;
-    ctx.fillStyle = companionLook.pants;
-    ctx.fillRect(-34, 48, 28, 96);
-    ctx.strokeRect(-34, 48, 28, 96);
-    ctx.fillRect(6, 48, 28, 96);
-    ctx.strokeRect(6, 48, 28, 96);
-
-    ctx.fillStyle = companionLook.jacket;
-    ctx.beginPath();
-    ctx.roundRect(-52, -32, 104, 92, 26);
-    ctx.fill();
-    ctx.stroke();
-
-    drawModularHead(ctx, companionLook, mood, 'curious', -1, 0);
-    ctx.restore();
-  }
-
-  let charX = w * 0.5 + characterSide * (w * 0.16) + charPanX + motion.entryOffsetX;
-  let charY = horizonY + 125 + motion.breatheY;
-  let scale = 1.0;
-  let torsoLean = facingDir * 0.04 * motion.walkAmp;
-
-  if (camera === 'dramatic-closeup') {
-    charX = w * (characterSide === 1 ? 0.6 : 0.4) + charPanX * 0.6;
-    charY = h * 0.67 + motion.breatheY * 0.8;
-    scale = 1.52;
-    torsoLean = facingDir * (0.04 + 0.04 * motion.actionBell);
-  } else if (camera === 'low-angle-action') {
-    charX =
-      w * (characterSide === 0 ? 0.48 : characterSide === -1 ? 0.36 : 0.64) +
-      charPanX +
-      motion.entryOffsetX;
-    charY = horizonY + 86 + motion.breatheY - (pose === 'shocked-recoil' ? 14 * motion.actionBell : 0);
-    scale = 1.18;
-    torsoLean = facingDir * (-0.08 - 0.06 * motion.actionBell);
-  } else {
-    charX =
-      w * (characterSide === -1 ? 0.34 : characterSide === 1 ? 0.66 : 0.48) +
-      charPanX +
-      motion.entryOffsetX;
-    charY = horizonY + 132 + motion.breatheY;
-    scale = 0.94;
-  }
-
-  const walkSwing = Math.sin(motion.walkPhase) * motion.walkAmp;
+function drawSingleCharacterRigInstance(params: {
+  ctx: CanvasRenderingContext2D;
+  trait: VectorCharacterTrait;
+  x: number;
+  y: number;
+  scale: number;
+  facingDir: 1 | -1;
+  pose: CharacterPose;
+  expression: SceneCompositionPlan['expression'];
+  showLegs: boolean;
+  torsoLean: number;
+  walkSwing: number;
+  blinkAmount: number;
+  mood: MoodPalette;
+  motion: SceneMotionState;
+  isLead: boolean;
+}) {
+  const {
+    ctx,
+    trait,
+    x,
+    y,
+    scale,
+    facingDir,
+    pose,
+    expression,
+    showLegs,
+    torsoLean,
+    walkSwing,
+    blinkAmount,
+    mood,
+    motion,
+    isLead,
+  } = params;
+  const look = trait.look;
+  const torsoHalfW = 62 * look.shoulderScale;
 
   ctx.save();
-  ctx.translate(charX, charY);
-  ctx.scale(scale, scale);
+  ctx.translate(x, y);
+  ctx.scale(scale * look.heightScale, scale * look.heightScale);
   ctx.strokeStyle = mood.outline;
   ctx.lineWidth = 5.5;
 
-  // Grounded drop shadow module (outside torso rotation)
-  if (camera !== 'dramatic-closeup') {
+  if (showLegs) {
     ctx.fillStyle = mood.shadow;
     ctx.beginPath();
-    ctx.ellipse(0, 156, 78, 16, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, 156, 78 * look.shoulderScale, 16, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Articulated legs module with entrance walk stride
     const strideShift = walkSwing * 22;
-    ctx.fillStyle = characterLook.pants;
+    ctx.fillStyle = look.pants;
     ctx.beginPath();
     ctx.roundRect(-42 - strideShift * 0.4, 46, 34, 108, 12);
     ctx.fill();
     ctx.stroke();
 
-    const restingStride = pose === 'carrying-action' ? 16 : pose === 'shocked-recoil' ? -12 : 8;
+    const restingStride =
+      isLead && pose === 'carrying-action'
+        ? 16
+        : isLead && pose === 'shocked-recoil'
+        ? -12
+        : 8;
     ctx.beginPath();
     ctx.roundRect(8 + restingStride * 0.3 + strideShift * 0.4, 46, 34, 108, 12);
     ctx.fill();
@@ -1294,11 +1525,13 @@ function drawModularCharacterRig(
 
   ctx.rotate(torsoLean);
 
-  // Back arm module with swing choreography
+  // Back arm module
   ctx.save();
-  ctx.translate(-58 * facingDir, -4);
-  ctx.rotate(-walkSwing * 0.45 + (pose === 'shocked-recoil' ? -0.55 * motion.actionBell : 0));
-  ctx.fillStyle = characterLook.jacketShade;
+  ctx.translate(-(torsoHalfW - 4) * facingDir, -4);
+  ctx.rotate(
+    -walkSwing * 0.45 + (isLead && pose === 'shocked-recoil' ? -0.55 * motion.actionBell : 0)
+  );
+  ctx.fillStyle = look.jacketShade;
   ctx.beginPath();
   ctx.roundRect(-14, 0, 28, 78, 14);
   ctx.fill();
@@ -1306,30 +1539,30 @@ function drawModularCharacterRig(
   ctx.restore();
 
   // Torso module
-  ctx.fillStyle = characterLook.jacket;
+  ctx.fillStyle = look.jacket;
   ctx.beginPath();
-  ctx.roundRect(-62, -16, 124, 96, 30);
+  ctx.roundRect(-torsoHalfW, -16, torsoHalfW * 2, 96, 30);
   ctx.fill();
   ctx.stroke();
 
-  ctx.fillStyle = characterLook.jacketShade;
+  ctx.fillStyle = look.jacketShade;
   ctx.beginPath();
-  ctx.roundRect(facingDir === 1 ? -60 : 12, -10, 48, 84, 20);
+  ctx.roundRect(facingDir === 1 ? -(torsoHalfW - 2) : 12, -10, 46 * look.shoulderScale, 84, 20);
   ctx.fill();
 
-  // Cel-shaded rim light highlight along torso edge
+  // Cel-shaded rim light highlight
   ctx.save();
   ctx.strokeStyle = mood.rimLight;
   ctx.globalAlpha = mood.rimAlpha;
   ctx.lineWidth = 4;
   ctx.beginPath();
-  ctx.moveTo(facingDir === 1 ? 58 : -58, -6);
-  ctx.lineTo(facingDir === 1 ? 58 : -58, 66);
+  ctx.moveTo(facingDir === 1 ? torsoHalfW - 4 : -(torsoHalfW - 4), -6);
+  ctx.lineTo(facingDir === 1 ? torsoHalfW - 4 : -(torsoHalfW - 4), 66);
   ctx.stroke();
   ctx.restore();
 
   // Collar
-  ctx.fillStyle = characterLook.shirt;
+  ctx.fillStyle = look.shirt;
   ctx.strokeStyle = mood.outline;
   ctx.lineWidth = 4.5;
   ctx.beginPath();
@@ -1340,7 +1573,7 @@ function drawModularCharacterRig(
   ctx.fill();
   ctx.stroke();
 
-  if (characterLook.hasBackpackOrStrap) {
+  if (look.hasBackpackOrStrap) {
     ctx.fillStyle = mood.propSecondary;
     ctx.beginPath();
     ctx.moveTo(-36, -16);
@@ -1352,59 +1585,59 @@ function drawModularCharacterRig(
     ctx.stroke();
   }
 
-  // Head module (subtle expressive tilt during main action)
+  // Head module
   ctx.save();
   ctx.translate(0, -14);
   ctx.rotate(facingDir * 0.04 * motion.actionBell);
-  drawModularHead(ctx, characterLook, mood, expression, facingDir, motion.blinkAmount);
+  drawModularHead(ctx, look, mood, expression, facingDir, blinkAmount);
   ctx.restore();
 
   // Front arm & prop interaction module
   ctx.save();
   ctx.strokeStyle = mood.outline;
   ctx.lineWidth = 5;
-  if (pose === 'reaching-wonder') {
-    ctx.translate(facingDir * 44, 6);
+  if (isLead && pose === 'reaching-wonder') {
+    ctx.translate(facingDir * (torsoHalfW - 18), 6);
     ctx.rotate(facingDir * (-0.42 - 0.34 * motion.actionBell) + walkSwing * 0.35);
-    ctx.fillStyle = characterLook.jacket;
+    ctx.fillStyle = look.jacket;
     ctx.beginPath();
     ctx.roundRect(-14, -8, 92, 30, 14);
     ctx.fill();
     ctx.stroke();
 
-    ctx.fillStyle = characterLook.skin;
+    ctx.fillStyle = look.skin;
     ctx.beginPath();
     ctx.arc(82, 7, 15, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
-  } else if (pose === 'carrying-action') {
-    ctx.translate(facingDir * 36, 12 - 8 * motion.actionBell);
+  } else if (isLead && pose === 'carrying-action') {
+    ctx.translate(facingDir * (torsoHalfW - 26), 12 - 8 * motion.actionBell);
     ctx.rotate(walkSwing * 0.15);
-    ctx.fillStyle = characterLook.jacket;
+    ctx.fillStyle = look.jacket;
     ctx.beginPath();
     ctx.roundRect(-14, -10, 68, 28, 13);
     ctx.fill();
     ctx.stroke();
 
     drawCardboardBox(ctx, facingDir * 46, -12, 62, 48, -0.06 * facingDir, mood, false);
-  } else if (pose === 'shocked-recoil') {
-    ctx.translate(facingDir * 54, -18);
+  } else if (isLead && pose === 'shocked-recoil') {
+    ctx.translate(facingDir * (torsoHalfW - 8), -18);
     ctx.rotate(facingDir * (-0.85 - 0.35 * motion.actionBell));
-    ctx.fillStyle = characterLook.jacket;
+    ctx.fillStyle = look.jacket;
     ctx.beginPath();
     ctx.roundRect(-12, -10, 72, 28, 13);
     ctx.fill();
     ctx.stroke();
 
-    ctx.fillStyle = characterLook.skin;
+    ctx.fillStyle = look.skin;
     ctx.beginPath();
     ctx.arc(64, 4, 14, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
   } else {
-    ctx.translate(facingDir * 38, 16);
+    ctx.translate(facingDir * (torsoHalfW - 24), 16);
     ctx.rotate(facingDir * (-0.38 - 0.25 * motion.actionBell) + walkSwing * 0.3);
-    ctx.fillStyle = characterLook.jacket;
+    ctx.fillStyle = look.jacket;
     ctx.beginPath();
     ctx.roundRect(-12, -10, 66, 26, 12);
     ctx.fill();
@@ -1413,6 +1646,121 @@ function drawModularCharacterRig(
   ctx.restore();
 
   ctx.restore();
+}
+
+function drawDynamicCast(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  plan: SceneCompositionPlan,
+  motion: SceneMotionState
+) {
+  const { cast, pose, mood, characterSide, camera, expression } = plan;
+  const horizonY = h * plan.horizonRatio;
+  const charPanX = motion.panX * 0.72;
+  const walkSwing = Math.sin(motion.walkPhase) * motion.walkAmp;
+
+  // Render supporting midground cast members (indices 2..3) behind lead duo
+  if (cast.length >= 3 && camera !== 'dramatic-closeup') {
+    const midSlots = [
+      { x: w * 0.5, y: horizonY + 84, scale: 0.7, dir: 1 as const },
+      { x: w * 0.84, y: horizonY + 96, scale: 0.66, dir: -1 as const },
+    ];
+    for (let i = 2; i < cast.length && i - 2 < midSlots.length; i++) {
+      const slot = midSlots[i - 2];
+      drawSingleCharacterRigInstance({
+        ctx,
+        trait: cast[i],
+        x: slot.x - charPanX * 0.35,
+        y: slot.y + motion.breatheY * 0.45,
+        scale: slot.scale,
+        facingDir: slot.dir,
+        pose: 'duo-conversation',
+        expression: 'curious',
+        showLegs: true,
+        torsoLean: 0,
+        walkSwing: 0,
+        blinkAmount: 0,
+        mood,
+        motion,
+        isLead: false,
+      });
+    }
+  }
+
+  // Secondary character slot (index 1) when actually cast in this scene
+  if (cast.length >= 2) {
+    const compX = w * (cast.length >= 3 ? 0.72 : 0.71) - charPanX * 0.48;
+    const compY = horizonY + 126 + motion.breatheY * 0.55;
+    drawSingleCharacterRigInstance({
+      ctx,
+      trait: cast[1],
+      x: compX,
+      y: compY,
+      scale: camera === 'dramatic-closeup' ? 1.15 : 0.84,
+      facingDir: -1,
+      pose: 'duo-conversation',
+      expression: expression === 'alert' ? 'alert' : 'curious',
+      showLegs: camera !== 'dramatic-closeup',
+      torsoLean: -0.02 * motion.actionBell,
+      walkSwing: 0,
+      blinkAmount: 0,
+      mood,
+      motion,
+      isLead: false,
+    });
+  }
+
+  // Primary lead character (index 0)
+  const lead = cast[0];
+  if (!lead) return;
+
+  const facingDir: 1 | -1 = characterSide === 1 ? -1 : 1;
+  let charX = w * 0.5 + characterSide * (w * 0.16) + charPanX + motion.entryOffsetX;
+  let charY = horizonY + 125 + motion.breatheY;
+  let scale = 1.0;
+  let torsoLean = facingDir * 0.04 * motion.walkAmp;
+
+  if (camera === 'dramatic-closeup') {
+    charX = w * (characterSide === 1 ? 0.6 : 0.36) + charPanX * 0.6;
+    charY = h * 0.67 + motion.breatheY * 0.8;
+    scale = cast.length >= 2 ? 1.32 : 1.52;
+    torsoLean = facingDir * (0.04 + 0.04 * motion.actionBell);
+  } else if (camera === 'low-angle-action') {
+    charX =
+      w * (characterSide === 0 ? 0.48 : characterSide === -1 ? 0.34 : 0.64) +
+      charPanX +
+      motion.entryOffsetX;
+    charY =
+      horizonY + 86 + motion.breatheY - (pose === 'shocked-recoil' ? 14 * motion.actionBell : 0);
+    scale = 1.16;
+    torsoLean = facingDir * (-0.08 - 0.06 * motion.actionBell);
+  } else {
+    charX =
+      w * (cast.length >= 3 ? 0.25 : characterSide === -1 ? 0.32 : characterSide === 1 ? 0.66 : 0.48) +
+      charPanX +
+      motion.entryOffsetX;
+    charY = horizonY + 132 + motion.breatheY;
+    scale = cast.length >= 3 ? 0.88 : 0.94;
+  }
+
+  drawSingleCharacterRigInstance({
+    ctx,
+    trait: lead,
+    x: charX,
+    y: charY,
+    scale,
+    facingDir,
+    pose,
+    expression,
+    showLegs: camera !== 'dramatic-closeup',
+    torsoLean,
+    walkSwing,
+    blinkAmount: motion.blinkAmount,
+    mood,
+    motion,
+    isLead: true,
+  });
 }
 
 function drawLightingAndMotionFX(
@@ -1425,7 +1773,6 @@ function drawLightingAndMotionFX(
   const { mood, motifs, camera, characterSide } = plan;
 
   ctx.save();
-  // Diagonal volumetric lighting beam
   const beamShift = Math.sin(motion.elapsedSeconds * 1.4 + motion.t * Math.PI) * 20;
   ctx.fillStyle = mood.beamColor;
   ctx.beginPath();
@@ -1436,19 +1783,13 @@ function drawLightingAndMotionFX(
   ctx.closePath();
   ctx.fill();
 
-  // Dynamic sweeping vector motion arcs during action/magic/alert beats
   if (motifs.floatingAlert || motifs.magicGlow || camera === 'low-angle-action') {
     ctx.strokeStyle = mood.rimLight;
     ctx.globalAlpha = 0.35 + 0.45 * motion.actionBell;
     ctx.lineWidth = 4;
     ctx.beginPath();
     ctx.moveTo(w * 0.12, h * 0.45);
-    ctx.quadraticCurveTo(
-      w * 0.34,
-      h * 0.24 - motion.actionBell * 28,
-      w * 0.74,
-      h * 0.32
-    );
+    ctx.quadraticCurveTo(w * 0.34, h * 0.24 - motion.actionBell * 28, w * 0.74, h * 0.32);
     ctx.stroke();
 
     ctx.lineWidth = 2.5;
@@ -1458,7 +1799,6 @@ function drawLightingAndMotionFX(
     ctx.stroke();
   }
 
-  // Drifting ambient dust / magic sparkles driven by elapsedSeconds
   const particleCount = motifs.magicGlow ? 16 : 8;
   for (let i = 0; i < particleCount; i++) {
     const px = ((i * 137 + characterSide * 60 + w + motion.elapsedSeconds * 12) % (w - 80)) + 40;
@@ -1495,11 +1835,9 @@ function drawForegroundSilhouetteLayer(
   const fgPanX = motion.panX * 1.35;
 
   ctx.save();
-  // Foreground framing silhouette accents (1.35x parallax) for true multi-plane depth
   ctx.fillStyle = mood.fgSilhouette;
 
   if (camera === 'dramatic-closeup') {
-    // Soft radial vignette framing dramatic close-up reaction
     const rad = ctx.createRadialGradient(
       w * 0.5,
       h * 0.45,
@@ -1513,7 +1851,6 @@ function drawForegroundSilhouetteLayer(
     ctx.fillStyle = rad;
     ctx.fillRect(0, 0, w, h);
   } else {
-    // Left / right foreground silhouette corners (doorframe / stacked edge)
     const silSide = characterSide === -1 ? 1 : -1;
     ctx.globalAlpha = 0.88;
     ctx.beginPath();
@@ -1532,7 +1869,6 @@ function drawForegroundSilhouetteLayer(
     ctx.fill();
   }
 
-  // Bottom safe gradient scrim to guarantee high contrast for lower-third subtitle box
   ctx.globalAlpha = 1;
   const edgeGrad = ctx.createLinearGradient(0, h * 0.72, 0, h);
   edgeGrad.addColorStop(0, 'rgba(9, 13, 24, 0)');
@@ -1545,7 +1881,7 @@ function drawForegroundSilhouetteLayer(
 
 /**
  * Renders a complete time-animated Flat-Style 2D Vector Cartoon scene (720x1280)
- * parameterized by normalized progress `t` (0..1) and `elapsedSeconds`.
+ * using a dynamic character registry cast strictly per scene.
  * Zero debug, prompt, or metadata text overlays are drawn onto the canvas artwork.
  */
 export function renderSceneVectorComposition(params: {
@@ -1556,9 +1892,18 @@ export function renderSceneVectorComposition(params: {
   height: number;
   segProgress: number;
   elapsedSeconds?: number;
+  characterBible?: CharacterProfile[];
 }): void {
-  const { ctx, scene, width: w, height: h, segProgress, elapsedSeconds = 0 } = params;
-  const plan = analyzeSceneComposition(scene);
+  const {
+    ctx,
+    scene,
+    width: w,
+    height: h,
+    segProgress,
+    elapsedSeconds = 0,
+    characterBible,
+  } = params;
+  const plan = analyzeSceneComposition(scene, characterBible);
   const motion = computeSceneMotion(segProgress, elapsedSeconds, plan);
 
   ctx.save();
@@ -1569,8 +1914,9 @@ export function renderSceneVectorComposition(params: {
 
   drawBackdropAndEnvironment(ctx, w, h, plan, motion);
   drawPerspectiveFloor(ctx, w, h, plan, motion);
+  drawCrowdSilhouettes(ctx, w, h, plan, motion);
   drawStorytellingProps(ctx, w, h, plan, motion);
-  drawModularCharacterRig(ctx, w, h, plan, motion);
+  drawDynamicCast(ctx, w, h, plan, motion);
   drawLightingAndMotionFX(ctx, w, h, plan, motion);
   drawForegroundSilhouetteLayer(ctx, w, h, plan, motion);
 

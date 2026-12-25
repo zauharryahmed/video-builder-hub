@@ -129,7 +129,7 @@ export async function runStep1Foundation(params: {
 }): Promise<Step1Output> {
   const systemInstruction = `You are a senior short-form video and comic story architect.
 Strict rules:
-1. Create 1 to 3 original, unbranded characters only (no copyrighted or trademarked IP).
+1. Create a dynamic cast of original, unbranded characters (no copyrighted or trademarked IP) covering every primary and recurring character actually required by the premise and outline (e.g., 1, 2, 4, or more—do not artificially cap the cast at 3, and do not invent unused filler characters).
 2. Lock every character's visual appearance, clothing, and palette into a verbatim reusable "lockedPromptBlock".
 3. Lock a consistent Storyteller Voice Bible with a verbatim "lockedVoiceBlock".
 4. Build a 16-scene outline where each scene is 4 to 5 seconds long, totaling 64 to 80 seconds (strictly inside the 60-90s vertical video target).
@@ -146,7 +146,7 @@ Tone Default: ${params.profile.toneDefault}
 Generate the Step 1 Foundation:
 - storyTitle
 - totalDurationSeconds (sum of all 16 scenes, 60-90)
-- characterBible (1 to 3 original unbranded characters)
+- characterBible (all primary and recurring original unbranded characters required by the premise—no fixed min/max limit)
 - voiceBible (single cohesive Storyteller voice profile)
 - sceneOutline (exactly 16 scenes numbered 1 through 16, 4-5 seconds each).`;
 
@@ -284,7 +284,7 @@ export async function runStep2Scenes1To8(params: {
   const systemInstruction = `You are a vertical short-form video director producing exact scene JSON breakdowns.
 Rules:
 - Visual style for every scene MUST explicitly reflect "${params.profile.visualStyle}".
-- Copy the locked Character Bible and Voice Bible references verbatim into "characterBibleRef" and "voiceBibleRef" so downstream image/TTS generators stay 100% consistent.
+- Copy the locked Character Bible entries ONLY for characters who actually appear in that scene verbatim into "characterBibleRef", and copy the Voice Bible verbatim into "voiceBibleRef" so downstream rendering stays 100% consistent without crowding frames.
 - Narration must be punchy English suited to a 4-5 second clip (8-14 words per scene).
 - Subtitles must be synced, concise lower-third display text.`;
 
@@ -335,7 +335,7 @@ export async function runStep3Scenes9To16(params: {
 Rules:
 - Maintain seamless narrative continuity from Scenes 1-8 and deliver a memorable climax + payoff by Scene 16.
 - Visual style MUST explicitly reflect "${params.profile.visualStyle}".
-- Copy the locked Character Bible and Voice Bible references verbatim into "characterBibleRef" and "voiceBibleRef".
+- Copy the locked Character Bible entries ONLY for characters who actually appear in that scene verbatim into "characterBibleRef", and copy the Voice Bible verbatim into "voiceBibleRef".
 - Narration must be punchy English suited to 4-5 seconds per scene (8-14 words).`;
 
   const prompt = `Story Title: ${params.step1.storyTitle}

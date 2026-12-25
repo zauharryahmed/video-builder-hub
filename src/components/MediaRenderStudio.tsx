@@ -203,6 +203,12 @@ export function MediaRenderStudio({
           </div>
         )}
 
+        {mediaState.renderedVideo.audioWarning && (
+          <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/40 text-xs text-amber-200">
+            Audio capture notice: {mediaState.renderedVideo.audioWarning}
+          </div>
+        )}
+
         {(mediaState.renderedVideo.objectUrl || mediaState.renderedComicSheet.objectUrl) && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {mediaState.renderedVideo.objectUrl && (
@@ -219,9 +225,12 @@ export function MediaRenderStudio({
                     </h3>
                     <p className="text-xs text-slate-400 mt-1 leading-relaxed">
                       {allScenes.length} Flat-Style 2D Vector Cartoon scenes, synced lower-third
-                      subtitles, local/TTS audio timeline, and{' '}
-                      {Math.round(mediaRule.watermark.opacity * 100)}% {mediaRule.watermark.text}{' '}
-                      looping watermark.
+                      subtitles,{' '}
+                      {mediaState.renderedVideo.hasAudioTrack === false
+                        ? 'no audio track captured'
+                        : 'live Web Audio bed & TTS mix'}
+                      , and {Math.round(mediaRule.watermark.opacity * 100)}%{' '}
+                      {mediaRule.watermark.text} looping watermark.
                     </p>
                   </div>
                   <a

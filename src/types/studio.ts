@@ -106,6 +106,8 @@ export interface PresetMediaState {
     mimeType: string | null;
     fileExtension: 'mp4' | 'webm';
     progressPct: number;
+    hasAudioTrack?: boolean;
+    audioWarning?: string;
     error?: string;
   };
   renderedComicSheet: {

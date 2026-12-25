@@ -33,7 +33,11 @@ import {
   runStep4ComicAndSocial,
 } from './services/geminiRunner';
 import { generateSceneTtsBlobUrl } from './services/mediaClient';
-import { buildLocalDurationWavBlobUrl, stopWebSpeech } from './services/localVoiceFallback';
+import {
+  buildLocalDurationWavBlobUrl,
+  ensureSharedAudioContext,
+  stopWebSpeech,
+} from './services/localVoiceFallback';
 import {
   renderComicSheetBlobUrl,
   renderStoryVideoBlobUrl,
@@ -150,12 +154,15 @@ export default function App() {
       for (const scene of allScenes) {
         if (cancelled) break;
         generatedAudioFallbacks[scene.sceneNumber] = buildLocalDurationWavBlobUrl(
-          scene.durationSeconds || 4
+          scene.durationSeconds || 4,
+          scene.sceneNumber,
+          `${scene.bgmCue} ${scene.sfxCue} ${scene.visualAction}`
         );
         try {
           const url = await renderVectorSceneFrameBlobUrl({
             scene,
             rule: activeMediaRule,
+            characterBible: draft.step1?.characterBible,
             storyTitle: draft.step1?.storyTitle,
           });
           if (cancelled) {
@@ -189,7 +196,7 @@ export default function App() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft.step2, draft.step3, draft.step1?.storyTitle, activeProfile.id]);
+  }, [draft.step2, draft.step3, draft.step1?.storyTitle, draft.step1?.characterBible, activeProfile.id]);
 
   if (!authReady) {
     return (
@@ -425,12 +432,21 @@ export default function App() {
   }
 
   async function handleRenderVideo() {
+    // Unlock shared AudioContext immediately within the user click gesture
+    let sharedAudioCtx: AudioContext | undefined;
+    try {
+      sharedAudioCtx = await ensureSharedAudioContext();
+    } catch {
+      // renderStoryVideoBlobUrl will surface a clear fallback warning if Web Audio is unavailable
+    }
+
     setMediaState((prev) => ({
       ...prev,
       renderedVideo: {
         ...prev.renderedVideo,
         status: 'generating',
         progressPct: 1,
+        audioWarning: undefined,
         error: undefined,
       },
     }));
@@ -440,8 +456,10 @@ export default function App() {
         scenes: allScenes,
         sceneAudios: mediaState.sceneAudios,
         sceneLocalAudioFallbacks: mediaState.sceneLocalAudioFallbacks,
+        characterBible: draft.step1?.characterBible,
         rule: activeMediaRule,
         storyTitle: draft.step1?.storyTitle,
+        audioCtx: sharedAudioCtx,
         onProgress: (pct) => {
           setMediaState((prev) => ({
             ...prev,
@@ -464,6 +482,8 @@ export default function App() {
             objectUrl: result.objectUrl,
             mimeType: result.mimeType,
             fileExtension: result.fileExtension,
+            hasAudioTrack: result.hasAudioTrack,
+            audioWarning: result.audioWarning,
             progressPct: 100,
           },
         };
@@ -498,6 +518,7 @@ export default function App() {
       const objectUrl = await renderComicSheetBlobUrl({
         panels,
         rule: activeMediaRule,
+        characterBible: draft.step1?.characterBible,
       });
 
       setMediaState((prev) => {
@@ -540,7 +561,7 @@ export default function App() {
     {
       step: 1,
       title: 'Step 1 · Bibles & Outline',
-      subtitle: 'Characters (1–3), Voice & 16 scenes',
+      subtitle: 'Dynamic Cast, Voice & 16 scenes',
       done: Boolean(draft.step1),
       disabled: runningStep !== null || !draft.topic.trim(),
     },

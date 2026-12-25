@@ -1,5 +1,11 @@
 import type { PresetMediaRule } from '../config/presetMediaRules';
-import type { ComicPanel, MediaAssetState, SceneBreakdown } from '../types/studio';
+import type {
+  CharacterProfile,
+  ComicPanel,
+  MediaAssetState,
+  SceneBreakdown,
+} from '../types/studio';
+import { ensureSharedAudioContext, scheduleSynthSceneBed } from './localVoiceFallback';
 import { renderSceneVectorComposition } from './vectorSceneEngine';
 
 function wrapLines(
@@ -36,6 +42,7 @@ export function drawVectorCartoonSceneFrame(params: {
   height: number;
   segProgress: number;
   elapsedSeconds?: number;
+  characterBible?: CharacterProfile[];
   storyTitle?: string;
 }): void {
   renderSceneVectorComposition({
@@ -46,6 +53,7 @@ export function drawVectorCartoonSceneFrame(params: {
     height: params.height,
     segProgress: params.segProgress,
     elapsedSeconds: params.elapsedSeconds,
+    characterBible: params.characterBible,
   });
 }
 
@@ -142,9 +150,10 @@ function drawPresetWatermark(
 export async function renderVectorSceneFrameBlobUrl(params: {
   scene: SceneBreakdown;
   rule: PresetMediaRule;
+  characterBible?: CharacterProfile[];
   storyTitle?: string;
 }): Promise<string> {
-  const { scene, rule, storyTitle } = params;
+  const { scene, rule, characterBible, storyTitle } = params;
   const w = 360;
   const h = 640;
   const canvas = document.createElement('canvas');
@@ -163,6 +172,7 @@ export async function renderVectorSceneFrameBlobUrl(params: {
     height: 1280,
     segProgress: 0.42,
     elapsedSeconds: scene.sceneNumber * 2.5,
+    characterBible,
     storyTitle,
   });
   if (rule.subtitleRule.enabled) {
@@ -183,10 +193,11 @@ export async function renderVectorSceneFrameBlobUrl(params: {
 function pickRecorderMimeType(): { mimeType: string; fileExtension: 'mp4' | 'webm' } {
   const candidates: Array<{ mimeType: string; ext: 'mp4' | 'webm' }> = [
     { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
-    { mimeType: 'video/mp4', ext: 'mp4' },
     { mimeType: 'video/webm;codecs=vp9,opus', ext: 'webm' },
     { mimeType: 'video/webm;codecs=vp8,opus', ext: 'webm' },
+    { mimeType: 'video/webm;codecs=vp9', ext: 'webm' },
     { mimeType: 'video/webm', ext: 'webm' },
+    { mimeType: 'video/mp4', ext: 'mp4' },
   ];
 
   for (const item of candidates) {
@@ -201,18 +212,23 @@ export async function renderStoryVideoBlobUrl(params: {
   scenes: SceneBreakdown[];
   sceneAudios: Record<number, MediaAssetState>;
   sceneLocalAudioFallbacks?: Record<number, string>;
+  characterBible?: CharacterProfile[];
   rule: PresetMediaRule;
   storyTitle?: string;
+  audioCtx?: AudioContext;
   onProgress: (pct: number) => void;
 }): Promise<{
   objectUrl: string;
   mimeType: string;
   fileExtension: 'mp4' | 'webm';
+  hasAudioTrack: boolean;
+  audioWarning?: string;
 }> {
   const {
     scenes,
     sceneAudios,
     sceneLocalAudioFallbacks = {},
+    characterBible,
     rule,
     storyTitle,
     onProgress,
@@ -234,33 +250,59 @@ export async function renderStoryVideoBlobUrl(params: {
 
   onProgress(5);
 
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const audioCtx = new AudioCtx();
-  const dest = audioCtx.createMediaStreamDestination();
+  // Reuse unlocked AudioContext passed from click gesture (or initialize/resume one)
+  const audioCtx = params.audioCtx || (await ensureSharedAudioContext());
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume();
+  }
 
-  const silentGain = audioCtx.createGain();
-  silentGain.gain.value = 0;
+  const dest = audioCtx.createMediaStreamDestination();
+  const masterBus = audioCtx.createGain();
+  masterBus.gain.value = 1.0;
+  masterBus.connect(dest);
+
+  const voiceBus = audioCtx.createGain();
+  voiceBus.gain.value = 1.0;
+  voiceBus.connect(masterBus);
+
+  const bgmBus = audioCtx.createGain();
+  bgmBus.gain.value = 0.72;
+  bgmBus.connect(masterBus);
+
+  // Ultra-low keep-alive carrier (-66 dB) so audio encoder stays active across pauses
+  const keepAliveGain = audioCtx.createGain();
+  keepAliveGain.gain.value = 0.0005;
   const keepAliveOsc = audioCtx.createOscillator();
-  keepAliveOsc.connect(silentGain);
-  silentGain.connect(dest);
+  keepAliveOsc.frequency.value = 40;
+  keepAliveOsc.connect(keepAliveGain);
+  keepAliveGain.connect(masterBus);
   keepAliveOsc.start();
 
-  const decodedBuffers = new Map<number, AudioBuffer>();
+  const decodedVoiceBuffers = new Map<number, AudioBuffer>();
+  const decodedLocalBuffers = new Map<number, AudioBuffer>();
+
   for (const scene of scenes) {
-    const audioUrl =
-      sceneAudios[scene.sceneNumber]?.objectUrl ||
-      sceneLocalAudioFallbacks[scene.sceneNumber] ||
-      null;
-    if (audioUrl) {
+    const ttsUrl = sceneAudios[scene.sceneNumber]?.objectUrl || null;
+    if (ttsUrl) {
       try {
-        const resp = await fetch(audioUrl);
+        const resp = await fetch(ttsUrl);
         const arrayBuf = await resp.arrayBuffer();
-        const decoded = await audioCtx.decodeAudioData(arrayBuf);
-        decodedBuffers.set(scene.sceneNumber, decoded);
+        const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
+        decodedVoiceBuffers.set(scene.sceneNumber, decoded);
       } catch {
-        // Continue cleanly using scene.durationSeconds if an audio clip cannot decode
+        // Fall through to local track
+      }
+    }
+
+    const localWavUrl = sceneLocalAudioFallbacks[scene.sceneNumber] || null;
+    if (localWavUrl) {
+      try {
+        const resp = await fetch(localWavUrl);
+        const arrayBuf = await resp.arrayBuffer();
+        const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
+        decodedLocalBuffers.set(scene.sceneNumber, decoded);
+      } catch {
+        // Deterministic Web Audio synth bed will cover this scene
       }
     }
   }
@@ -268,30 +310,41 @@ export async function renderStoryVideoBlobUrl(params: {
   onProgress(12);
 
   const segments = scenes.map((scene) => {
-    const audioBuf = decodedBuffers.get(scene.sceneNumber);
+    const voiceBuf = decodedVoiceBuffers.get(scene.sceneNumber) || null;
+    const localBuf = decodedLocalBuffers.get(scene.sceneNumber) || null;
     const dur = Math.max(
       scene.durationSeconds || 4,
-      audioBuf ? audioBuf.duration + 0.35 : 0
+      voiceBuf ? voiceBuf.duration + 0.35 : 0
     );
     return {
       scene,
       durationSec: dur,
-      audioBuffer: audioBuf || null,
+      voiceBuffer: voiceBuf,
+      localBuffer: localBuf,
     };
   });
 
   const totalDurationSec = segments.reduce((acc, s) => acc + s.durationSec, 0);
 
   const canvasStream = canvas.captureStream(30);
+  const liveAudioTracks = dest.stream
+    .getAudioTracks()
+    .filter((track) => track.readyState === 'live');
+  const hasAudioTrack = liveAudioTracks.length > 0;
+  const audioWarning = hasAudioTrack
+    ? undefined
+    : 'Browser did not attach a live Web Audio capture track to MediaRecorder; exported video may be silent.';
+
   const combinedStream = new MediaStream([
     ...canvasStream.getVideoTracks(),
-    ...dest.stream.getAudioTracks(),
+    ...liveAudioTracks,
   ]);
 
   const { mimeType, fileExtension } = pickRecorderMimeType();
   const recorder = new MediaRecorder(combinedStream, {
     mimeType,
     videoBitsPerSecond: 3_500_000,
+    ...(hasAudioTrack ? { audioBitsPerSecond: 128_000 } : {}),
   });
 
   const chunks: BlobPart[] = [];
@@ -310,88 +363,169 @@ export async function renderStoryVideoBlobUrl(params: {
     };
   });
 
-  if (audioCtx.state === 'suspended') {
-    await audioCtx.resume();
-  }
+  const scheduledSources: Array<AudioBufferSourceNode | OscillatorNode> = [];
 
-  recorder.start(250);
-
-  let audioOffset = audioCtx.currentTime + 0.08;
-  for (const seg of segments) {
-    if (seg.audioBuffer) {
-      const src = audioCtx.createBufferSource();
-      src.buffer = seg.audioBuffer;
-      src.connect(dest);
-      src.start(audioOffset);
+  try {
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
     }
-    audioOffset += seg.durationSec;
-  }
 
-  const startMs = performance.now();
-  await new Promise<void>((resolve) => {
-    const tick = () => {
-      const elapsedSec = (performance.now() - startMs) / 1000;
-      if (elapsedSec >= totalDurationSec) {
-        resolve();
-        return;
-      }
+    recorder.start(250);
 
-      let acc = 0;
-      let currentSeg = segments[segments.length - 1];
-      let segLocalSec = 0;
-      for (const seg of segments) {
-        if (elapsedSec <= acc + seg.durationSec) {
-          currentSeg = seg;
-          segLocalSec = Math.max(0, elapsedSec - acc);
-          break;
+    let audioOffset = audioCtx.currentTime + 0.08;
+    for (const seg of segments) {
+      if (seg.voiceBuffer) {
+        // Route Gemini TTS override into voiceBus and auto-duck bgmBus
+        const voiceSrc = audioCtx.createBufferSource();
+        voiceSrc.buffer = seg.voiceBuffer;
+        voiceSrc.connect(voiceBus);
+        voiceSrc.start(audioOffset);
+        scheduledSources.push(voiceSrc);
+
+        bgmBus.gain.setTargetAtTime(0.14, audioOffset, 0.08);
+        bgmBus.gain.setTargetAtTime(
+          0.72,
+          audioOffset + Math.max(0.2, seg.voiceBuffer.duration - 0.1),
+          0.14
+        );
+
+        // Keep soft ambient bed underneath voiceover
+        if (seg.localBuffer) {
+          const bedSrc = audioCtx.createBufferSource();
+          bedSrc.buffer = seg.localBuffer;
+          bedSrc.connect(bgmBus);
+          bedSrc.start(audioOffset);
+          scheduledSources.push(bedSrc);
+        } else {
+          scheduledSources.push(
+            ...scheduleSynthSceneBed({
+              audioCtx,
+              targetBus: bgmBus,
+              startTime: audioOffset,
+              durationSec: seg.durationSec,
+              sceneNumber: seg.scene.sceneNumber,
+              cueText: `${seg.scene.bgmCue} ${seg.scene.sfxCue} ${seg.scene.visualAction}`,
+            })
+          );
         }
-        acc += seg.durationSec;
+      } else if (seg.localBuffer) {
+        // Route audible local memory-only WAV ambient track into bgmBus
+        bgmBus.gain.setTargetAtTime(0.72, audioOffset, 0.06);
+        const localSrc = audioCtx.createBufferSource();
+        localSrc.buffer = seg.localBuffer;
+        localSrc.connect(bgmBus);
+        localSrc.start(audioOffset);
+        scheduledSources.push(localSrc);
+      } else {
+        // Deterministic Web Audio synth bed fallback so video is never silent
+        bgmBus.gain.setTargetAtTime(0.72, audioOffset, 0.06);
+        scheduledSources.push(
+          ...scheduleSynthSceneBed({
+            audioCtx,
+            targetBus: bgmBus,
+            startTime: audioOffset,
+            durationSec: seg.durationSec,
+            sceneNumber: seg.scene.sceneNumber,
+            cueText: `${seg.scene.bgmCue} ${seg.scene.sfxCue} ${seg.scene.visualAction}`,
+          })
+        );
       }
+      audioOffset += seg.durationSec;
+    }
 
-      const segProgress = Math.min(
-        1,
-        segLocalSec / Math.max(0.1, currentSeg.durationSec)
-      );
-      ctx.clearRect(0, 0, width, height);
+    const startMs = performance.now();
+    await new Promise<void>((resolve) => {
+      const tick = () => {
+        const elapsedSec = (performance.now() - startMs) / 1000;
+        if (elapsedSec >= totalDurationSec) {
+          resolve();
+          return;
+        }
 
-      drawVectorCartoonSceneFrame({
-        ctx,
-        scene: currentSeg.scene,
-        rule,
-        width,
-        height,
-        segProgress,
-        elapsedSeconds: elapsedSec,
-        storyTitle,
-      });
+        let acc = 0;
+        let currentSeg = segments[segments.length - 1];
+        let segLocalSec = 0;
+        for (const seg of segments) {
+          if (elapsedSec <= acc + seg.durationSec) {
+            currentSeg = seg;
+            segLocalSec = Math.max(0, elapsedSec - acc);
+            break;
+          }
+          acc += seg.durationSec;
+        }
 
-      if (rule.subtitleRule.enabled) {
-        const subText = currentSeg.scene.subtitles || currentSeg.scene.narration;
-        drawLowerThirdSubtitle(ctx, subText, width, height);
-      }
+        const segProgress = Math.min(
+          1,
+          segLocalSec / Math.max(0.1, currentSeg.durationSec)
+        );
+        ctx.clearRect(0, 0, width, height);
 
-      drawPresetWatermark(ctx, rule, width, height, elapsedSec);
+        drawVectorCartoonSceneFrame({
+          ctx,
+          scene: currentSeg.scene,
+          rule,
+          width,
+          height,
+          segProgress,
+          elapsedSeconds: elapsedSec,
+          characterBible,
+          storyTitle,
+        });
 
-      onProgress(
-        Math.min(98, Math.round(15 + (elapsedSec / totalDurationSec) * 83))
-      );
+        if (rule.subtitleRule.enabled) {
+          const subText = currentSeg.scene.subtitles || currentSeg.scene.narration;
+          drawLowerThirdSubtitle(ctx, subText, width, height);
+        }
+
+        drawPresetWatermark(ctx, rule, width, height, elapsedSec);
+
+        onProgress(
+          Math.min(98, Math.round(15 + (elapsedSec / totalDurationSec) * 83))
+        );
+        requestAnimationFrame(tick);
+      };
+
       requestAnimationFrame(tick);
+    });
+
+    if (recorder.state !== 'inactive') {
+      recorder.stop();
+    }
+    const videoBlob = await recordingPromise;
+    onProgress(100);
+
+    return {
+      objectUrl: URL.createObjectURL(videoBlob),
+      mimeType,
+      fileExtension,
+      hasAudioTrack,
+      audioWarning,
     };
-
-    requestAnimationFrame(tick);
-  });
-
-  recorder.stop();
-  const videoBlob = await recordingPromise;
-  keepAliveOsc.stop();
-  await audioCtx.close();
-  onProgress(100);
-
-  return {
-    objectUrl: URL.createObjectURL(videoBlob),
-    mimeType,
-    fileExtension,
-  };
+  } finally {
+    scheduledSources.forEach((node) => {
+      try {
+        node.stop();
+      } catch {
+        // Already stopped
+      }
+      try {
+        node.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    });
+    try {
+      keepAliveOsc.stop();
+    } catch {
+      // Already stopped
+    }
+    voiceBus.disconnect();
+    bgmBus.disconnect();
+    keepAliveGain.disconnect();
+    masterBus.disconnect();
+    canvasStream.getTracks().forEach((t) => t.stop());
+    dest.stream.getTracks().forEach((t) => t.stop());
+  }
 }
 
 /**
@@ -401,8 +535,9 @@ export async function renderStoryVideoBlobUrl(params: {
 export async function renderComicSheetBlobUrl(params: {
   panels: ComicPanel[];
   rule: PresetMediaRule;
+  characterBible?: CharacterProfile[];
 }): Promise<string> {
-  const { panels, rule } = params;
+  const { panels, rule, characterBible } = params;
   const w = rule.comicResolution.width; // 1080
   const h = rule.comicResolution.height; // 1350
 
@@ -463,7 +598,9 @@ export async function renderComicSheetBlobUrl(params: {
       rule,
       width: 720,
       height: 1280,
-      segProgress: 0.35,
+      segProgress: 0.42,
+      elapsedSeconds: panel.panelNumber * 2.5,
+      characterBible,
     });
     ctx.restore();
 
