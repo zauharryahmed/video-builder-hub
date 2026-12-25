@@ -2,47 +2,73 @@ import { GeminiAuthError, GeminiRateLimitError } from './geminiRunner';
 
 export class GeminiMediaHttpError extends Error {
   public readonly status: number;
+  public readonly stage?: string;
+  public readonly details?: string;
   public readonly upstreamStatus?: number;
   public readonly upstreamCode?: string;
 
   constructor(params: {
     message: string;
     status: number;
+    stage?: string;
+    details?: string;
     upstreamStatus?: number;
     upstreamCode?: string;
   }) {
     super(params.message);
     this.name = 'GeminiMediaHttpError';
     this.status = params.status;
+    this.stage = params.stage;
+    this.details = params.details;
     this.upstreamStatus = params.upstreamStatus;
     this.upstreamCode = params.upstreamCode;
   }
 }
 
 async function throwMediaApiError(res: Response): Promise<never> {
+  const rawText = (await res.text().catch(() => '')).trim();
   let message = `Media request failed (HTTP ${res.status})`;
+  let stage: string | undefined;
+  let details: string | undefined;
   let upstreamStatus: number | undefined = res.status;
   let upstreamCode: string | undefined;
 
-  try {
-    const body = (await res.json()) as {
-      error?: string;
-      upstreamStatus?: number;
-      upstreamCode?: string;
-      upstreamMessage?: string;
-      code?: string;
-    };
-    if (body?.error) {
-      message = body.error;
+  if (rawText) {
+    try {
+      const body = JSON.parse(rawText) as {
+        error?: string;
+        stage?: string;
+        details?: string;
+        upstreamStatus?: number;
+        upstreamCode?: string;
+        upstreamMessage?: string;
+        code?: string;
+        message?: string;
+      };
+
+      const primaryMsg = body.error || body.message || body.upstreamMessage;
+      stage = body.stage;
+      details = body.details;
+
+      if (typeof body.upstreamStatus === 'number') {
+        upstreamStatus = body.upstreamStatus;
+      }
+      if (body.upstreamCode || body.code) {
+        upstreamCode = body.upstreamCode || body.code;
+      }
+
+      if (primaryMsg) {
+        const stageTag = stage ? `[stage: ${stage}] ` : '';
+        const extraDetails =
+          details && !primaryMsg.includes(details) ? ` — ${details}` : '';
+        message = `${stageTag}${primaryMsg}${extraDetails}`;
+      } else {
+        message = `HTTP ${res.status}: ${rawText.slice(0, 400)}`;
+      }
+    } catch {
+      // Non-JSON response (e.g., Vercel FUNCTION_INVOCATION_FAILED plain text or HTML)
+      message = `HTTP ${res.status}: ${rawText.slice(0, 400)}`;
     }
-    if (typeof body?.upstreamStatus === 'number') {
-      upstreamStatus = body.upstreamStatus;
-    }
-    if (body?.upstreamCode || body?.code) {
-      upstreamCode = body.upstreamCode || body.code;
-    }
-  } catch {
-    // ignore non-JSON body
   }
 
   if (res.status === 429 || upstreamStatus === 429) {
@@ -61,6 +87,8 @@ async function throwMediaApiError(res: Response): Promise<never> {
   throw new GeminiMediaHttpError({
     message,
     status: res.status,
+    stage,
+    details,
     upstreamStatus,
     upstreamCode,
   });

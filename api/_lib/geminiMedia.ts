@@ -1,5 +1,3 @@
-import { GoogleGenAI } from '@google/genai';
-
 export interface ApiRequestLike {
   method?: string;
   headers: Record<string, string | string[] | undefined>;
@@ -11,7 +9,7 @@ export interface ApiResponseLike {
   setHeader: (name: string, value: string) => void;
   send: (body: unknown) => void;
   json: (body: unknown) => void;
-  end: () => void;
+  end: (chunk?: unknown) => void;
 }
 
 interface UpstreamErrorInfo {
@@ -20,14 +18,51 @@ interface UpstreamErrorInfo {
   message: string;
 }
 
+export type MediaExecutionStage =
+  | 'cors_and_method'
+  | 'auth_header'
+  | 'parse_request'
+  | 'sdk_import'
+  | 'sdk_init'
+  | 'upstream_call'
+  | 'serialize_response'
+  | 'unexpected';
+
 export function applyCorsHeaders(res: ApiResponseLike): void {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-gemini-api-key');
 }
 
+export function sendSafeJson(
+  res: ApiResponseLike,
+  statusCode: number,
+  payload: Record<string, unknown>
+): void {
+  try {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    if (typeof res.status === 'function' && typeof res.json === 'function') {
+      res.status(statusCode).json(payload);
+      return;
+    }
+    if (typeof res.status === 'function' && typeof res.end === 'function') {
+      res.status(statusCode).end(JSON.stringify(payload));
+      return;
+    }
+    res.end(JSON.stringify(payload));
+  } catch {
+    // Last-resort response write
+    try {
+      res.end(JSON.stringify(payload));
+    } catch {
+      // Response already closed
+    }
+  }
+}
+
 export function extractApiKey(req: ApiRequestLike): string {
-  const headerVal = req.headers['x-gemini-api-key'];
+  const headerVal = req.headers?.['x-gemini-api-key'];
   if (Array.isArray(headerVal)) {
     return (headerVal[0] || '').trim();
   }
@@ -104,7 +139,6 @@ function extractUpstreamError(error: unknown): UpstreamErrorInfo {
     inspectObject(error);
   }
 
-  // Parse embedded JSON payload inside SDK error message (e.g. `got status: 400 ... {"error":{...}}`)
   if (message) {
     const jsonMatch = message.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
@@ -126,7 +160,7 @@ function extractUpstreamError(error: unknown): UpstreamErrorInfo {
           message = inner.message;
         }
       } catch {
-        // Ignore unparseable message tail
+        // Ignore unparseable JSON tail
       }
     }
   }
@@ -134,12 +168,15 @@ function extractUpstreamError(error: unknown): UpstreamErrorInfo {
   const lowerMsg = (message || '').toLowerCase();
   const lowerCode = (code || '').toLowerCase();
 
-  // Infer HTTP status from known Google API status codes/phrases if numeric status was omitted
   if (!status) {
     const codeMatch = message.match(/\b(400|401|403|404|408|409|429|500|502|503|504)\b/);
     if (codeMatch) {
       status = Number(codeMatch[1]);
-    } else if (lowerCode === 'resource_exhausted' || lowerMsg.includes('quota') || lowerMsg.includes('rate limit')) {
+    } else if (
+      lowerCode === 'resource_exhausted' ||
+      lowerMsg.includes('quota') ||
+      lowerMsg.includes('rate limit')
+    ) {
       status = 429;
     } else if (
       lowerCode === 'unauthenticated' ||
@@ -184,7 +221,6 @@ function shouldTryFallbackModel(info: UpstreamErrorInfo): boolean {
   if (info.status === 404) return true;
   if (info.status === 400) {
     const msg = info.message.toLowerCase();
-    // Do NOT retry fallback if the API key itself is invalid
     if (msg.includes('api key') || msg.includes('api_key_invalid')) {
       return false;
     }
@@ -206,7 +242,6 @@ async function withTransientRetries<T>(fn: () => Promise<T>, maxRetries = 2): Pr
     } catch (error) {
       lastError = error;
       const info = extractUpstreamError(error);
-      // Never retry 4xx errors (400/401/403/404/429)
       if (info.status >= 400 && info.status < 500) {
         throw error;
       }
@@ -224,9 +259,10 @@ function sendDiagnosticError(params: {
   info: UpstreamErrorInfo;
   apiKey: string;
   endpoint: 'image' | 'tts';
+  stage: MediaExecutionStage;
   attemptedModels: string[];
 }): void {
-  const { res, info, apiKey, endpoint, attemptedModels } = params;
+  const { res, info, apiKey, endpoint, stage, attemptedModels } = params;
   const keyType = getKeyType(apiKey);
   const isAuthRejection =
     info.status === 400 || info.status === 401 || info.status === 403;
@@ -239,8 +275,10 @@ function sendDiagnosticError(params: {
     diagnosticMessage = `AQ... auth key rejected by Gemini ${endpoint.toUpperCase()} endpoint (upstream HTTP ${info.status} ${info.code}): ${info.message}. Gemini Image/TTS endpoints require a Google AI Studio key (AIza...) or OAuth token; AQ... keys are not accepted on this endpoint. Switch Google accounts or use Raw JSON & prompt export.`;
   }
 
-  res.status(httpStatus).json({
+  sendSafeJson(res, httpStatus, {
     error: diagnosticMessage,
+    stage,
+    details: info.message,
     upstreamStatus: info.status,
     upstreamCode: info.code,
     upstreamMessage: info.message,
@@ -251,7 +289,12 @@ function sendDiagnosticError(params: {
   });
 }
 
-function wrapPcmAsWav(pcmBuffer: Buffer, sampleRate = 24000, channels = 1, bitDepth = 16): Buffer {
+function wrapPcmAsWav(
+  pcmBuffer: Buffer,
+  sampleRate = 24000,
+  channels = 1,
+  bitDepth = 16
+): Buffer {
   const byteRate = (sampleRate * channels * bitDepth) / 8;
   const blockAlign = (channels * bitDepth) / 8;
   const header = Buffer.alloc(44);
@@ -259,8 +302,8 @@ function wrapPcmAsWav(pcmBuffer: Buffer, sampleRate = 24000, channels = 1, bitDe
   header.writeUInt32LE(36 + pcmBuffer.length, 4);
   header.write('WAVE', 8);
   header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16); // PCM chunk size
-  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
   header.writeUInt16LE(channels, 22);
   header.writeUInt32LE(sampleRate, 24);
   header.writeUInt32LE(byteRate, 28);
@@ -271,193 +314,262 @@ function wrapPcmAsWav(pcmBuffer: Buffer, sampleRate = 24000, channels = 1, bitDe
   return Buffer.concat([header, pcmBuffer]);
 }
 
+async function loadGoogleGenAIClass() {
+  const mod = await import('@google/genai');
+  const Ctor =
+    mod.GoogleGenAI ||
+    (mod as unknown as { default?: { GoogleGenAI?: typeof mod.GoogleGenAI } }).default
+      ?.GoogleGenAI;
+  if (!Ctor) {
+    throw new Error('GoogleGenAI constructor was not found in @google/genai module exports.');
+  }
+  return Ctor;
+}
+
 export async function handleGenerateImageRequest(
   req: ApiRequestLike,
   res: ApiResponseLike
 ): Promise<void> {
-  applyCorsHeaders(res);
+  let stage: MediaExecutionStage = 'cors_and_method';
 
-  if (req.method === 'OPTIONS') {
-    res.status(204).end();
-    return;
-  }
-  if (req.method !== 'POST') {
-    res.status(405).json({ error: 'Method not allowed', status: 405 });
-    return;
-  }
-
-  const apiKey = extractApiKey(req);
-  if (!apiKey) {
-    res.status(401).json({
-      error: 'Missing x-gemini-api-key header.',
-      upstreamStatus: 401,
-      upstreamCode: 'UNAUTHENTICATED',
-      status: 401,
-    });
-    return;
-  }
-
-  let body: {
-    prompt?: string;
-    aspectRatio?: '9:16' | '4:5' | '1:1' | '16:9';
-    model?: string;
-  };
   try {
-    body = parseJsonBody(req);
-  } catch {
-    res.status(400).json({
-      error: 'Invalid JSON request body.',
-      upstreamStatus: 400,
-      upstreamCode: 'INVALID_ARGUMENT',
-      status: 400,
-    });
-    return;
-  }
+    applyCorsHeaders(res);
 
-  const prompt = (body.prompt || '').trim();
-  const aspectRatio = body.aspectRatio || '9:16';
-  const requestedModel = (body.model || 'gemini-3.1-flash-lite-image').trim();
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      sendSafeJson(res, 405, {
+        error: `Method ${req.method || 'unknown'} not allowed`,
+        stage,
+        details: 'Use POST',
+        status: 405,
+      });
+      return;
+    }
 
-  if (!prompt) {
-    res.status(400).json({
-      error: 'Prompt is required.',
-      upstreamStatus: 400,
-      upstreamCode: 'INVALID_ARGUMENT',
-      status: 400,
-    });
-    return;
-  }
+    stage = 'auth_header';
+    const apiKey = extractApiKey(req);
+    if (!apiKey) {
+      sendSafeJson(res, 401, {
+        error: 'Missing x-gemini-api-key header.',
+        stage,
+        details: 'Include x-gemini-api-key header with your Gemini API key.',
+        upstreamStatus: 401,
+        upstreamCode: 'UNAUTHENTICATED',
+        status: 401,
+      });
+      return;
+    }
 
-  const ai = new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      timeout: 60_000,
-      headers: { 'User-Agent': 'aistudio-build' },
-    },
-  });
-
-  const modelCandidates = Array.from(
-    new Set([requestedModel, 'gemini-3.1-flash-lite-image', 'gemini-2.5-flash-image'])
-  );
-  const attemptedModels: string[] = [];
-  let lastError: unknown = null;
-
-  for (const model of modelCandidates) {
-    attemptedModels.push(model);
+    stage = 'parse_request';
+    let body: {
+      prompt?: string;
+      aspectRatio?: '9:16' | '4:5' | '1:1' | '16:9';
+      model?: string;
+    };
     try {
-      const interaction = await withTransientRetries(() =>
-        ai.interactions.create({
-          model,
-          input: prompt,
-          response_format: {
-            type: 'image',
-            aspect_ratio: aspectRatio,
+      body = parseJsonBody(req);
+    } catch (parseErr) {
+      sendSafeJson(res, 400, {
+        error: 'Invalid JSON request body.',
+        stage,
+        details: parseErr instanceof Error ? parseErr.message : String(parseErr),
+        upstreamStatus: 400,
+        upstreamCode: 'INVALID_ARGUMENT',
+        status: 400,
+      });
+      return;
+    }
+
+    const prompt = (body.prompt || '').trim();
+    const aspectRatio = body.aspectRatio || '9:16';
+    const requestedModel = (body.model || 'gemini-3.1-flash-lite-image').trim();
+
+    if (!prompt) {
+      sendSafeJson(res, 400, {
+        error: 'Prompt is required.',
+        stage,
+        details: 'Request body must contain a non-empty prompt.',
+        upstreamStatus: 400,
+        upstreamCode: 'INVALID_ARGUMENT',
+        status: 400,
+      });
+      return;
+    }
+
+    stage = 'sdk_import';
+    let GoogleGenAICtor: Awaited<ReturnType<typeof loadGoogleGenAIClass>>;
+    try {
+      GoogleGenAICtor = await loadGoogleGenAIClass();
+    } catch (importErr) {
+      sendSafeJson(res, 500, {
+        error: 'Failed to load @google/genai SDK in serverless runtime.',
+        stage,
+        details: importErr instanceof Error ? importErr.message : String(importErr),
+        status: 500,
+      });
+      return;
+    }
+
+    stage = 'sdk_init';
+    let ai: InstanceType<typeof GoogleGenAICtor>;
+    try {
+      ai = new GoogleGenAICtor({
+        apiKey,
+        apiVersion: 'v1beta',
+        httpOptions: {
+          timeout: 55_000,
+          headers: { 'User-Agent': 'aistudio-build' },
+        },
+      });
+    } catch (initErr) {
+      sendSafeJson(res, 500, {
+        error: 'Failed to initialize GoogleGenAI client.',
+        stage,
+        details: initErr instanceof Error ? initErr.message : String(initErr),
+        status: 500,
+      });
+      return;
+    }
+
+    stage = 'upstream_call';
+    const modelCandidates = Array.from(
+      new Set([requestedModel, 'gemini-3.1-flash-lite-image', 'gemini-2.5-flash-image'])
+    );
+    const attemptedModels: string[] = [];
+    let lastError: unknown = null;
+
+    for (const model of modelCandidates) {
+      attemptedModels.push(model);
+      try {
+        const interaction = await withTransientRetries(() =>
+          ai.interactions.create({
+            model,
+            input: prompt,
+            response_format: {
+              type: 'image',
+              aspect_ratio: aspectRatio,
+            },
+            store: false,
+          })
+        );
+
+        let imageData = interaction.output_image?.data;
+        let mimeType = interaction.output_image?.mime_type || 'image/png';
+
+        if (!imageData) {
+          for (const step of interaction.steps ?? []) {
+            if (step.type === 'model_output') {
+              for (const block of step.content ?? []) {
+                if (block.type === 'image' && block.data) {
+                  imageData = block.data;
+                  mimeType = block.mime_type || 'image/png';
+                  break;
+                }
+              }
+            }
+            if (imageData) break;
+          }
+        }
+
+        if (!imageData) {
+          sendSafeJson(res, 502, {
+            error: `Model "${model}" completed (${interaction.status || 'unknown'}) without image output.`,
+            stage,
+            details: `No image block present in interaction steps.`,
+            upstreamStatus: 502,
+            upstreamCode: 'EMPTY_IMAGE_OUTPUT',
+            attemptedModels,
+            status: 502,
+          });
+          return;
+        }
+
+        stage = 'serialize_response';
+        const buffer = Buffer.from(imageData, 'base64');
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Model-Used', model);
+        res.status(200).send(buffer);
+        return;
+      } catch (error) {
+        lastError = error;
+        const info = extractUpstreamError(error);
+        if (!shouldTryFallbackModel(info)) {
+          sendDiagnosticError({
+            res,
+            info,
+            apiKey,
+            endpoint: 'image',
+            stage,
+            attemptedModels,
+          });
+          return;
+        }
+      }
+    }
+
+    const fallbackGenContentModel = 'gemini-2.5-flash-image';
+    attemptedModels.push(`${fallbackGenContentModel}:generateContent`);
+    try {
+      const response = await withTransientRetries(() =>
+        ai.models.generateContent({
+          model: fallbackGenContentModel,
+          contents: prompt,
+          config: {
+            responseModalities: ['IMAGE'],
+            imageConfig: {
+              aspectRatio,
+            },
           },
-          store: false,
         })
       );
 
-      let imageData = interaction.output_image?.data;
-      let mimeType = interaction.output_image?.mime_type || 'image/png';
-
-      if (!imageData) {
-        for (const step of interaction.steps ?? []) {
-          if (step.type === 'model_output') {
-            for (const block of step.content ?? []) {
-              if (block.type === 'image' && block.data) {
-                imageData = block.data;
-                mimeType = block.mime_type || 'image/png';
-                break;
-              }
-            }
-          }
-          if (imageData) break;
+      const parts = response.candidates?.[0]?.content?.parts ?? [];
+      for (const part of parts) {
+        if (part.inlineData?.data) {
+          stage = 'serialize_response';
+          const mimeType = part.inlineData.mimeType || 'image/png';
+          const buffer = Buffer.from(part.inlineData.data, 'base64');
+          res.setHeader('Content-Type', mimeType);
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Model-Used', fallbackGenContentModel);
+          res.status(200).send(buffer);
+          return;
         }
       }
 
-      if (!imageData) {
-        res.status(502).json({
-          error: `Model "${model}" completed (${interaction.status || 'unknown'}) without image output.`,
-          upstreamStatus: 502,
-          upstreamCode: 'EMPTY_IMAGE_OUTPUT',
-          attemptedModels,
-          status: 502,
-        });
-        return;
-      }
-
-      const buffer = Buffer.from(imageData, 'base64');
-      res.setHeader('Content-Type', mimeType);
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('X-Model-Used', model);
-      res.status(200).send(buffer);
-      return;
-    } catch (error) {
-      lastError = error;
-      const info = extractUpstreamError(error);
-      if (!shouldTryFallbackModel(info)) {
-        sendDiagnosticError({
-          res,
-          info,
-          apiKey,
-          endpoint: 'image',
-          attemptedModels,
-        });
-        return;
-      }
-    }
-  }
-
-  // Final fallback via generateContent for standard Gemini Developer API keys if interactions endpoint returned 404/unsupported
-  const fallbackGenContentModel = 'gemini-2.5-flash-image';
-  attemptedModels.push(`${fallbackGenContentModel}:generateContent`);
-  try {
-    const response = await withTransientRetries(() =>
-      ai.models.generateContent({
-        model: fallbackGenContentModel,
-        contents: prompt,
-        config: {
-          responseModalities: ['IMAGE'],
-          imageConfig: {
-            aspectRatio,
-          },
+      const fallbackInfo = extractUpstreamError(lastError);
+      sendDiagnosticError({
+        res,
+        info: {
+          ...fallbackInfo,
+          message: `${fallbackInfo.message} (generateContent fallback returned no inline image)`,
         },
-      })
-    );
-
-    const parts = response.candidates?.[0]?.content?.parts ?? [];
-    for (const part of parts) {
-      if (part.inlineData?.data) {
-        const mimeType = part.inlineData.mimeType || 'image/png';
-        const buffer = Buffer.from(part.inlineData.data, 'base64');
-        res.setHeader('Content-Type', mimeType);
-        res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('X-Model-Used', fallbackGenContentModel);
-        res.status(200).send(buffer);
-        return;
-      }
+        apiKey,
+        endpoint: 'image',
+        stage,
+        attemptedModels,
+      });
+    } catch (fallbackError) {
+      const info = extractUpstreamError(fallbackError);
+      sendDiagnosticError({
+        res,
+        info,
+        apiKey,
+        endpoint: 'image',
+        stage,
+        attemptedModels,
+      });
     }
-
-    const fallbackInfo = extractUpstreamError(lastError);
-    sendDiagnosticError({
-      res,
-      info: {
-        ...fallbackInfo,
-        message: `${fallbackInfo.message} (generateContent fallback returned no inline image)`,
-      },
-      apiKey,
-      endpoint: 'image',
-      attemptedModels,
-    });
-  } catch (fallbackError) {
-    const info = extractUpstreamError(fallbackError);
-    sendDiagnosticError({
-      res,
-      info,
-      apiKey,
-      endpoint: 'image',
-      attemptedModels,
+  } catch (fatalError) {
+    sendSafeJson(res, 500, {
+      error: 'Unhandled image proxy failure.',
+      stage: stage === 'cors_and_method' ? 'unexpected' : stage,
+      details: fatalError instanceof Error ? fatalError.message : String(fatalError),
+      status: 500,
     });
   }
 }
@@ -466,197 +578,255 @@ export async function handleTtsRequest(
   req: ApiRequestLike,
   res: ApiResponseLike
 ): Promise<void> {
-  applyCorsHeaders(res);
+  let stage: MediaExecutionStage = 'cors_and_method';
 
-  if (req.method === 'OPTIONS') {
-    res.status(204).end();
-    return;
-  }
-  if (req.method !== 'POST') {
-    res.status(405).json({ error: 'Method not allowed', status: 405 });
-    return;
-  }
-
-  const apiKey = extractApiKey(req);
-  if (!apiKey) {
-    res.status(401).json({
-      error: 'Missing x-gemini-api-key header.',
-      upstreamStatus: 401,
-      upstreamCode: 'UNAUTHENTICATED',
-      status: 401,
-    });
-    return;
-  }
-
-  let body: {
-    text?: string;
-    style?: string;
-    voice?: string;
-  };
   try {
-    body = parseJsonBody(req);
-  } catch {
-    res.status(400).json({
-      error: 'Invalid JSON request body.',
-      upstreamStatus: 400,
-      upstreamCode: 'INVALID_ARGUMENT',
-      status: 400,
-    });
-    return;
-  }
+    applyCorsHeaders(res);
 
-  const text = (body.text || '').trim();
-  const style = (body.style || 'Clear, engaging short-form storyteller').trim();
-  const voice = body.voice || 'Kore';
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      sendSafeJson(res, 405, {
+        error: `Method ${req.method || 'unknown'} not allowed`,
+        stage,
+        details: 'Use POST',
+        status: 405,
+      });
+      return;
+    }
 
-  if (!text) {
-    res.status(400).json({
-      error: 'Narration text is required.',
-      upstreamStatus: 400,
-      upstreamCode: 'INVALID_ARGUMENT',
-      status: 400,
-    });
-    return;
-  }
+    stage = 'auth_header';
+    const apiKey = extractApiKey(req);
+    if (!apiKey) {
+      sendSafeJson(res, 401, {
+        error: 'Missing x-gemini-api-key header.',
+        stage,
+        details: 'Include x-gemini-api-key header with your Gemini API key.',
+        upstreamStatus: 401,
+        upstreamCode: 'UNAUTHENTICATED',
+        status: 401,
+      });
+      return;
+    }
 
-  const audioAi = new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      timeout: 60_000,
-      headers: { 'User-Agent': 'aistudio-build' },
-    },
-  });
-
-  const ttsCandidates = ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
-  const attemptedModels: string[] = [];
-  let lastError: unknown = null;
-
-  for (const model of ttsCandidates) {
-    attemptedModels.push(model);
+    stage = 'parse_request';
+    let body: {
+      text?: string;
+      style?: string;
+      voice?: string;
+    };
     try {
-      const interaction = await withTransientRetries(() =>
-        audioAi.interactions.create({
-          model,
-          input: [
-            {
-              type: 'text',
-              text,
-              annotations: [
+      body = parseJsonBody(req);
+    } catch (parseErr) {
+      sendSafeJson(res, 400, {
+        error: 'Invalid JSON request body.',
+        stage,
+        details: parseErr instanceof Error ? parseErr.message : String(parseErr),
+        upstreamStatus: 400,
+        upstreamCode: 'INVALID_ARGUMENT',
+        status: 400,
+      });
+      return;
+    }
+
+    const text = (body.text || '').trim();
+    const style = (body.style || 'Clear, engaging short-form storyteller').trim();
+    const voice = body.voice || 'Kore';
+
+    if (!text) {
+      sendSafeJson(res, 400, {
+        error: 'Narration text is required.',
+        stage,
+        details: 'Request body must contain non-empty text.',
+        upstreamStatus: 400,
+        upstreamCode: 'INVALID_ARGUMENT',
+        status: 400,
+      });
+      return;
+    }
+
+    stage = 'sdk_import';
+    let GoogleGenAICtor: Awaited<ReturnType<typeof loadGoogleGenAIClass>>;
+    try {
+      GoogleGenAICtor = await loadGoogleGenAIClass();
+    } catch (importErr) {
+      sendSafeJson(res, 500, {
+        error: 'Failed to load @google/genai SDK in serverless runtime.',
+        stage,
+        details: importErr instanceof Error ? importErr.message : String(importErr),
+        status: 500,
+      });
+      return;
+    }
+
+    stage = 'sdk_init';
+    let audioAi: InstanceType<typeof GoogleGenAICtor>;
+    try {
+      audioAi = new GoogleGenAICtor({
+        apiKey,
+        apiVersion: 'v1beta',
+        httpOptions: {
+          timeout: 55_000,
+          headers: { 'User-Agent': 'aistudio-build' },
+        },
+      });
+    } catch (initErr) {
+      sendSafeJson(res, 500, {
+        error: 'Failed to initialize GoogleGenAI TTS client.',
+        stage,
+        details: initErr instanceof Error ? initErr.message : String(initErr),
+        status: 500,
+      });
+      return;
+    }
+
+    stage = 'upstream_call';
+    const ttsCandidates = ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
+    const attemptedModels: string[] = [];
+    let lastError: unknown = null;
+
+    for (const model of ttsCandidates) {
+      attemptedModels.push(model);
+      try {
+        const interaction = await withTransientRetries(() =>
+          audioAi.interactions.create({
+            model,
+            input: [
+              {
+                type: 'text',
+                text,
+                annotations: [
+                  {
+                    type: 'speech_metadata',
+                    style,
+                  },
+                ],
+              },
+            ],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [
                 {
-                  type: 'speech_metadata',
-                  style,
+                  language: 'en-US',
+                  voice,
                 },
               ],
             },
-          ],
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [
-              {
-                language: 'en-US',
-                voice,
+            store: false,
+          })
+        );
+
+        const audio = interaction.output_audio;
+        if (!audio?.data) {
+          sendSafeJson(res, 502, {
+            error: `TTS model "${model}" completed (${interaction.status || 'unknown'}) without audio output.`,
+            stage,
+            details: 'No output_audio returned by TTS model.',
+            upstreamStatus: 502,
+            upstreamCode: 'EMPTY_AUDIO_OUTPUT',
+            attemptedModels,
+            status: 502,
+          });
+          return;
+        }
+
+        stage = 'serialize_response';
+        const rawBuffer = Buffer.from(audio.data, 'base64');
+        const mimeType = audio.mime_type || 'audio/wav';
+        const outputBuffer =
+          mimeType.includes('l16') || mimeType.includes('pcm')
+            ? wrapPcmAsWav(rawBuffer)
+            : rawBuffer;
+
+        res.setHeader('Content-Type', 'audio/wav');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Model-Used', model);
+        res.status(200).send(outputBuffer);
+        return;
+      } catch (error) {
+        lastError = error;
+        const info = extractUpstreamError(error);
+        if (!shouldTryFallbackModel(info)) {
+          sendDiagnosticError({
+            res,
+            info,
+            apiKey,
+            endpoint: 'tts',
+            stage,
+            attemptedModels,
+          });
+          return;
+        }
+      }
+    }
+
+    const fallbackTtsModel = 'gemini-2.5-flash-preview-tts';
+    attemptedModels.push(`${fallbackTtsModel}:generateContent`);
+    try {
+      const response = await withTransientRetries(() =>
+        audioAi.models.generateContent({
+          model: fallbackTtsModel,
+          contents: [{ parts: [{ text: `${style}: ${text}` }] }],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: voice },
               },
-            ],
+            },
           },
-          store: false,
         })
       );
 
-      const audio = interaction.output_audio;
-      if (!audio?.data) {
-        res.status(502).json({
-          error: `TTS model "${model}" completed (${interaction.status || 'unknown'}) without audio output.`,
-          upstreamStatus: 502,
-          upstreamCode: 'EMPTY_AUDIO_OUTPUT',
-          attemptedModels,
-          status: 502,
-        });
+      const inlineAudio = response.candidates?.[0]?.content?.parts?.find(
+        (p) => p.inlineData?.data
+      )?.inlineData;
+
+      if (inlineAudio?.data) {
+        stage = 'serialize_response';
+        const rawBuffer = Buffer.from(inlineAudio.data, 'base64');
+        const mime = (inlineAudio.mimeType || 'audio/wav').toLowerCase();
+        const wavBuffer =
+          mime.includes('wav') || mime.includes('mpeg') ? rawBuffer : wrapPcmAsWav(rawBuffer);
+
+        res.setHeader('Content-Type', 'audio/wav');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Model-Used', fallbackTtsModel);
+        res.status(200).send(wavBuffer);
         return;
       }
 
-      const rawBuffer = Buffer.from(audio.data, 'base64');
-      const mimeType = audio.mime_type || 'audio/wav';
-      const outputBuffer = mimeType.includes('l16') || mimeType.includes('pcm')
-        ? wrapPcmAsWav(rawBuffer)
-        : rawBuffer;
-
-      res.setHeader('Content-Type', 'audio/wav');
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('X-Model-Used', model);
-      res.status(200).send(outputBuffer);
-      return;
-    } catch (error) {
-      lastError = error;
-      const info = extractUpstreamError(error);
-      if (!shouldTryFallbackModel(info)) {
-        sendDiagnosticError({
-          res,
-          info,
-          apiKey,
-          endpoint: 'tts',
-          attemptedModels,
-        });
-        return;
-      }
-    }
-  }
-
-  // Final fallback via generateContent for standard Gemini Developer API keys
-  const fallbackTtsModel = 'gemini-2.5-flash-preview-tts';
-  attemptedModels.push(`${fallbackTtsModel}:generateContent`);
-  try {
-    const response = await withTransientRetries(() =>
-      audioAi.models.generateContent({
-        model: fallbackTtsModel,
-        contents: [{ parts: [{ text: `${style}: ${text}` }] }],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: voice },
-            },
-          },
+      const fallbackInfo = extractUpstreamError(lastError);
+      sendDiagnosticError({
+        res,
+        info: {
+          ...fallbackInfo,
+          message: `${fallbackInfo.message} (TTS generateContent fallback returned no inline audio)`,
         },
-      })
-    );
-
-    const inlineAudio = response.candidates?.[0]?.content?.parts?.find(
-      (p) => p.inlineData?.data
-    )?.inlineData;
-
-    if (inlineAudio?.data) {
-      const rawBuffer = Buffer.from(inlineAudio.data, 'base64');
-      const mime = (inlineAudio.mimeType || 'audio/wav').toLowerCase();
-      const wavBuffer =
-        mime.includes('wav') || mime.includes('mpeg') ? rawBuffer : wrapPcmAsWav(rawBuffer);
-
-      res.setHeader('Content-Type', 'audio/wav');
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('X-Model-Used', fallbackTtsModel);
-      res.status(200).send(wavBuffer);
-      return;
+        apiKey,
+        endpoint: 'tts',
+        stage,
+        attemptedModels,
+      });
+    } catch (fallbackError) {
+      const info = extractUpstreamError(fallbackError);
+      sendDiagnosticError({
+        res,
+        info,
+        apiKey,
+        endpoint: 'tts',
+        stage,
+        attemptedModels,
+      });
     }
-
-    const fallbackInfo = extractUpstreamError(lastError);
-    sendDiagnosticError({
-      res,
-      info: {
-        ...fallbackInfo,
-        message: `${fallbackInfo.message} (TTS generateContent fallback returned no inline audio)`,
-      },
-      apiKey,
-      endpoint: 'tts',
-      attemptedModels,
-    });
-  } catch (fallbackError) {
-    const info = extractUpstreamError(fallbackError);
-    sendDiagnosticError({
-      res,
-      info,
-      apiKey,
-      endpoint: 'tts',
-      attemptedModels,
+  } catch (fatalError) {
+    sendSafeJson(res, 500, {
+      error: 'Unhandled TTS proxy failure.',
+      stage: stage === 'cors_and_method' ? 'unexpected' : stage,
+      details: fatalError instanceof Error ? fatalError.message : String(fatalError),
+      status: 500,
     });
   }
 }

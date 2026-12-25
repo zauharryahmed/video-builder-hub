@@ -260,10 +260,14 @@ export function MediaRenderStudio({
                       </p>
 
                       {imgState.error && (
-                        <p className="text-[11px] text-red-300 line-clamp-2">{imgState.error}</p>
+                        <div className="p-2 rounded bg-red-500/10 border border-red-500/30 text-[11px] font-mono text-red-200 break-words leading-snug">
+                          Image: {imgState.error}
+                        </div>
                       )}
                       {audioState.error && (
-                        <p className="text-[11px] text-red-300 line-clamp-2">{audioState.error}</p>
+                        <div className="p-2 rounded bg-red-500/10 border border-red-500/30 text-[11px] font-mono text-red-200 break-words leading-snug">
+                          Voice: {audioState.error}
+                        </div>
                       )}
 
                       {audioState.objectUrl && (
@@ -446,7 +450,9 @@ export function MediaRenderStudio({
                       </p>
 
                       {panelState.error && (
-                        <p className="text-[11px] text-red-300 line-clamp-2">{panelState.error}</p>
+                        <div className="p-2 rounded bg-red-500/10 border border-red-500/30 text-[11px] font-mono text-red-200 break-words leading-snug">
+                          {panelState.error}
+                        </div>
                       )}
                     </div>
 
