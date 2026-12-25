@@ -101,6 +101,20 @@ export default function App() {
 
   // Media assets (Blob object URLs) live ONLY in memory state, never in localStorage
   const [mediaState, setMediaState] = useState<PresetMediaState>(() => createInitialMediaState());
+  const mediaStateRef = useRef<PresetMediaState>(mediaState);
+  mediaStateRef.current = mediaState;
+
+  const [activeTtsBatch, setActiveTtsBatch] = useState<{
+    batchIndex: number;
+    completed: number;
+    total: number;
+    failed: number;
+    currentSceneNumber: number | null;
+  } | null>(null);
+  const ttsBatchAbortRef = useRef<AbortController | null>(null);
+  const ttsBatchRunIdRef = useRef(0);
+  const prevUidRef = useRef<string | null>(null);
+
   const stepOutputsRef = useRef<HTMLDivElement | null>(null);
 
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('builder');
@@ -112,6 +126,20 @@ export default function App() {
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+      const nextUid = firebaseUser?.uid ?? null;
+      if (prevUidRef.current !== null && prevUidRef.current !== nextUid) {
+        stopWebSpeech();
+        ttsBatchRunIdRef.current += 1;
+        ttsBatchAbortRef.current?.abort();
+        ttsBatchAbortRef.current = null;
+        setActiveTtsBatch(null);
+        setMediaState((prev) => {
+          revokeAllMediaUrls(prev);
+          return createInitialMediaState();
+        });
+      }
+      prevUidRef.current = nextUid;
+
       setUser(firebaseUser);
       setAuthReady(true);
 
@@ -127,6 +155,13 @@ export default function App() {
       }
     });
     return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      ttsBatchRunIdRef.current += 1;
+      ttsBatchAbortRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
@@ -223,8 +258,49 @@ export default function App() {
     setErrorBanner(null);
   }
 
-  async function handleSwitchAccount() {
+  function cancelBatchTts() {
+    ttsBatchRunIdRef.current += 1;
+    ttsBatchAbortRef.current?.abort();
+    ttsBatchAbortRef.current = null;
+    setActiveTtsBatch(null);
+    setMediaState((prev) => {
+      let changed = false;
+      const nextSceneAudios = { ...prev.sceneAudios };
+      for (const [key, entry] of Object.entries(nextSceneAudios)) {
+        if (entry.status === 'queued' || entry.status === 'generating') {
+          changed = true;
+          nextSceneAudios[Number(key)] = {
+            ...entry,
+            status: entry.objectUrl ? 'done' : 'idle',
+          };
+        }
+      }
+      return changed ? { ...prev, sceneAudios: nextSceneAudios } : prev;
+    });
+  }
+
+  function clearAllMediaAndCancelBatch() {
     stopWebSpeech();
+    ttsBatchRunIdRef.current += 1;
+    ttsBatchAbortRef.current?.abort();
+    ttsBatchAbortRef.current = null;
+    setActiveTtsBatch(null);
+    setMediaState((prev) => {
+      revokeAllMediaUrls(prev);
+      return createInitialMediaState();
+    });
+  }
+
+  function handleSelectProfile(nextProfileId: string) {
+    if (nextProfileId === draft.selectedProfileId) return;
+    clearAllMediaAndCancelBatch();
+    setDraft((prev) => ({ ...prev, selectedProfileId: nextProfileId }));
+    setRateLimitAlert(null);
+    setErrorBanner(null);
+  }
+
+  async function handleSwitchAccount() {
+    clearAllMediaAndCancelBatch();
     await signOutAccount();
   }
 
@@ -240,6 +316,7 @@ export default function App() {
       if (prev.length <= 1) return prev;
       const filtered = prev.filter((p) => p.id !== id);
       if (draft.selectedProfileId === id) {
+        clearAllMediaAndCancelBatch();
         setDraft((d) => ({ ...d, selectedProfileId: filtered[0].id }));
       }
       return filtered;
@@ -247,15 +324,11 @@ export default function App() {
   }
 
   function handleResetDraft() {
-    stopWebSpeech();
+    clearAllMediaAndCancelBatch();
     setDraft((prev) => ({
       ...createEmptyDraft(prev.selectedProfileId),
       selectedModel: prev.selectedModel,
     }));
-    setMediaState((prev) => {
-      revokeAllMediaUrls(prev);
-      return createInitialMediaState();
-    });
     setOutputTab(1);
     setRateLimitAlert(null);
     setErrorBanner(null);
@@ -313,10 +386,7 @@ export default function App() {
           step3: null,
           step4: null,
         }));
-        setMediaState((prev) => {
-          revokeAllMediaUrls(prev);
-          return createInitialMediaState();
-        });
+        clearAllMediaAndCancelBatch();
         setOutputTab(1);
       } else if (step === 2) {
         if (!draft.step1) {
@@ -377,12 +447,43 @@ export default function App() {
     }
   }
 
+  function isAbortError(error: unknown): boolean {
+    return (
+      error instanceof DOMException
+        ? error.name === 'AbortError'
+        : error instanceof Error && error.name === 'AbortError'
+    );
+  }
+
+  function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = window.setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(true);
+      }, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   async function handleGenerateSceneAudio(
-    scene: SceneBreakdown
-  ): Promise<{ ok: boolean; fatalBatchError: boolean }> {
+    scene: SceneBreakdown,
+    options?: { signal?: AbortSignal; runId?: number }
+  ): Promise<{ ok: boolean; fatalBatchError: boolean; cancelled?: boolean }> {
     if (!apiKey.trim()) {
       setShowApiKeyModal(true);
       return { ok: false, fatalBatchError: true };
+    }
+
+    const isStaleRun = () =>
+      typeof options?.runId === 'number' && options.runId !== ttsBatchRunIdRef.current;
+
+    if (options?.signal?.aborted || isStaleRun()) {
+      return { ok: false, fatalBatchError: false, cancelled: true };
     }
 
     setMediaState((prev) => ({
@@ -402,7 +503,13 @@ export default function App() {
         text: scene.narration,
         style: scene.voiceBibleRef || activeProfile.toneDefault,
         voice: activeMediaRule.ttsVoice,
+        signal: options?.signal,
       });
+
+      if (options?.signal?.aborted || isStaleRun()) {
+        URL.revokeObjectURL(objectUrl);
+        return { ok: false, fatalBatchError: false, cancelled: true };
+      }
 
       setMediaState((prev) => {
         const previousUrl = prev.sceneAudios[scene.sceneNumber]?.objectUrl;
@@ -417,6 +524,26 @@ export default function App() {
       });
       return { ok: true, fatalBatchError: false };
     } catch (error) {
+      if (isAbortError(error) || options?.signal?.aborted || isStaleRun()) {
+        if (!isStaleRun()) {
+          setMediaState((prev) => {
+            const existing = prev.sceneAudios[scene.sceneNumber];
+            return {
+              ...prev,
+              sceneAudios: {
+                ...prev.sceneAudios,
+                [scene.sceneNumber]: {
+                  ...existing,
+                  status: existing?.objectUrl ? 'done' : 'idle',
+                  objectUrl: existing?.objectUrl || null,
+                },
+              },
+            };
+          });
+        }
+        return { ok: false, fatalBatchError: false, cancelled: true };
+      }
+
       const { message, fatalBatchError } = handleMediaError(
         error,
         `Scene ${scene.sceneNumber} voiceover failed.`
@@ -433,6 +560,145 @@ export default function App() {
         },
       }));
       return { ok: false, fatalBatchError };
+    }
+  }
+
+  async function handleGenerateBatchTts(
+    batchIndex: number,
+    batchScenes: SceneBreakdown[],
+    options?: { forceRegenerate?: boolean; retryFailedOnly?: boolean }
+  ): Promise<void> {
+    if (!apiKey.trim()) {
+      setShowApiKeyModal(true);
+      return;
+    }
+    if (activeTtsBatch !== null || batchScenes.length === 0) return;
+
+    const currentAudios = mediaStateRef.current.sceneAudios;
+    const targetScenes = batchScenes.filter((scene) => {
+      const entry = currentAudios[scene.sceneNumber];
+      const hasValidOverride = entry?.status === 'done' && Boolean(entry.objectUrl);
+      if (options?.retryFailedOnly) {
+        return entry?.status === 'error';
+      }
+      if (options?.forceRegenerate) {
+        return true;
+      }
+      return !hasValidOverride;
+    });
+
+    if (targetScenes.length === 0) return;
+
+    const runId = ttsBatchRunIdRef.current + 1;
+    ttsBatchRunIdRef.current = runId;
+    const controller = new AbortController();
+    ttsBatchAbortRef.current = controller;
+
+    setRateLimitAlert(null);
+    setErrorBanner(null);
+
+    const alreadyReadyCount = batchScenes.filter((scene) => {
+      if (targetScenes.some((t) => t.sceneNumber === scene.sceneNumber)) return false;
+      const entry = currentAudios[scene.sceneNumber];
+      return entry?.status === 'done' && Boolean(entry.objectUrl);
+    }).length;
+
+    let completedInRun = 0;
+    let failedInRun = 0;
+
+    setActiveTtsBatch({
+      batchIndex,
+      completed: alreadyReadyCount,
+      total: batchScenes.length,
+      failed: 0,
+      currentSceneNumber: targetScenes[0].sceneNumber,
+    });
+
+    // Queue all target scenes up front so UI immediately reflects pending sequence
+    setMediaState((prev) => {
+      const nextSceneAudios = { ...prev.sceneAudios };
+      for (const scene of targetScenes) {
+        const existing = nextSceneAudios[scene.sceneNumber];
+        nextSceneAudios[scene.sceneNumber] = {
+          status: 'queued',
+          objectUrl: existing?.objectUrl || null,
+        };
+      }
+      return {
+        ...prev,
+        sceneAudios: nextSceneAudios,
+      };
+    });
+
+    const THROTTLE_DELAY_MS = 1200;
+
+    try {
+      for (let i = 0; i < targetScenes.length; i++) {
+        if (controller.signal.aborted || ttsBatchRunIdRef.current !== runId) {
+          break;
+        }
+        const scene = targetScenes[i];
+        setActiveTtsBatch({
+          batchIndex,
+          completed: alreadyReadyCount + completedInRun,
+          total: batchScenes.length,
+          failed: failedInRun,
+          currentSceneNumber: scene.sceneNumber,
+        });
+
+        const outcome = await handleGenerateSceneAudio(scene, {
+          signal: controller.signal,
+          runId,
+        });
+
+        if (outcome.cancelled || ttsBatchRunIdRef.current !== runId) {
+          break;
+        }
+
+        if (outcome.ok) {
+          completedInRun += 1;
+        } else {
+          failedInRun += 1;
+        }
+
+        setActiveTtsBatch({
+          batchIndex,
+          completed: alreadyReadyCount + completedInRun,
+          total: batchScenes.length,
+          failed: failedInRun,
+          currentSceneNumber: null,
+        });
+
+        if (outcome.fatalBatchError) {
+          break;
+        }
+
+        if (i < targetScenes.length - 1) {
+          const canContinue = await sleepWithAbort(THROTTLE_DELAY_MS, controller.signal);
+          if (!canContinue) break;
+        }
+      }
+    } finally {
+      if (ttsBatchRunIdRef.current === runId) {
+        ttsBatchAbortRef.current = null;
+        setActiveTtsBatch(null);
+        // Revert any remaining queued scenes (e.g., stopped early on fatal error or cancel)
+        setMediaState((prev) => {
+          let changed = false;
+          const nextSceneAudios = { ...prev.sceneAudios };
+          for (const scene of targetScenes) {
+            const entry = nextSceneAudios[scene.sceneNumber];
+            if (entry?.status === 'queued') {
+              changed = true;
+              nextSceneAudios[scene.sceneNumber] = {
+                ...entry,
+                status: entry.objectUrl ? 'done' : 'idle',
+              };
+            }
+          }
+          return changed ? { ...prev, sceneAudios: nextSceneAudios } : prev;
+        });
+      }
     }
   }
 
@@ -751,7 +1017,7 @@ export default function App() {
             profiles={profiles}
             selectedProfileId={activeProfile.id}
             onSelectProfile={(id) => {
-              setDraft((prev) => ({ ...prev, selectedProfileId: id }));
+              handleSelectProfile(id);
               setWorkspaceTab('builder');
             }}
             onSaveProfile={handleSaveProfile}
@@ -793,9 +1059,7 @@ export default function App() {
                   <select
                     id="page-profile-select"
                     value={activeProfile.id}
-                    onChange={(e) =>
-                      setDraft((prev) => ({ ...prev, selectedProfileId: e.target.value }))
-                    }
+                    onChange={(e) => handleSelectProfile(e.target.value)}
                     className="w-full px-3 py-2 text-xs bg-[#0B0F17] border border-slate-700 rounded-lg text-white focus:outline-none focus:border-blue-500"
                   >
                     {profiles.map((p) => (
@@ -936,6 +1200,9 @@ export default function App() {
               draft={draft}
               mediaState={mediaState}
               onGenerateSceneAudio={handleGenerateSceneAudio}
+              onGenerateBatchTts={handleGenerateBatchTts}
+              onCancelBatchTts={cancelBatchTts}
+              activeTtsBatch={activeTtsBatch}
               onUploadBatchAudio={handleUploadBatchAudio}
               onClearBatchAudio={handleClearBatchAudio}
               onRenderVideo={handleRenderVideo}

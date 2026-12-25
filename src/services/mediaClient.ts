@@ -98,6 +98,7 @@ export async function generateSceneTtsBlobUrl(params: {
   text: string;
   style: string;
   voice: string;
+  signal?: AbortSignal;
 }): Promise<string> {
   if (!params.apiKey.trim()) {
     throw new GeminiAuthError('No Gemini API key is configured for this Google account.');
@@ -114,6 +115,7 @@ export async function generateSceneTtsBlobUrl(params: {
       style: params.style,
       voice: params.voice,
     }),
+    signal: params.signal,
   });
 
   if (!res.ok) {
