@@ -1,23 +1,69 @@
 import { GeminiAuthError, GeminiRateLimitError } from './geminiRunner';
 
+export class GeminiMediaHttpError extends Error {
+  public readonly status: number;
+  public readonly upstreamStatus?: number;
+  public readonly upstreamCode?: string;
+
+  constructor(params: {
+    message: string;
+    status: number;
+    upstreamStatus?: number;
+    upstreamCode?: string;
+  }) {
+    super(params.message);
+    this.name = 'GeminiMediaHttpError';
+    this.status = params.status;
+    this.upstreamStatus = params.upstreamStatus;
+    this.upstreamCode = params.upstreamCode;
+  }
+}
+
 async function throwMediaApiError(res: Response): Promise<never> {
   let message = `Media request failed (HTTP ${res.status})`;
+  let upstreamStatus: number | undefined = res.status;
+  let upstreamCode: string | undefined;
+
   try {
-    const body = (await res.json()) as { error?: string; code?: string };
+    const body = (await res.json()) as {
+      error?: string;
+      upstreamStatus?: number;
+      upstreamCode?: string;
+      upstreamMessage?: string;
+      code?: string;
+    };
     if (body?.error) {
       message = body.error;
+    }
+    if (typeof body?.upstreamStatus === 'number') {
+      upstreamStatus = body.upstreamStatus;
+    }
+    if (body?.upstreamCode || body?.code) {
+      upstreamCode = body.upstreamCode || body.code;
     }
   } catch {
     // ignore non-JSON body
   }
 
-  if (res.status === 429) {
+  if (res.status === 429 || upstreamStatus === 429) {
     throw new GeminiRateLimitError(message);
   }
-  if (res.status === 401 || res.status === 403) {
+  if (
+    res.status === 401 ||
+    res.status === 403 ||
+    upstreamCode === 'API_KEY_INVALID' ||
+    upstreamCode === 'UNAUTHENTICATED' ||
+    upstreamCode === 'PERMISSION_DENIED'
+  ) {
     throw new GeminiAuthError(message);
   }
-  throw new Error(message);
+
+  throw new GeminiMediaHttpError({
+    message,
+    status: res.status,
+    upstreamStatus,
+    upstreamCode,
+  });
 }
 
 export async function generatePresetImageBlobUrl(params: {

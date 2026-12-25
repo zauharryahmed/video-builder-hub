@@ -171,21 +171,29 @@ export default function App() {
     setErrorBanner(null);
   }
 
-  function handleMediaError(error: unknown, fallbackMessage: string): string {
+  const BATCH_THROTTLE_MS = 1200;
+
+  function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function handleMediaError(error: unknown, fallbackMessage: string): {
+    message: string;
+    fatalBatchError: boolean;
+  } {
     if (error instanceof GeminiRateLimitError) {
       setRateLimitAlert(
         `${error.message} — Completed steps and assets are preserved. Switch Google Accounts or use Raw JSON & prompt export below.`
       );
-      return error.message;
+      return { message: error.message, fatalBatchError: true };
     }
     if (error instanceof GeminiAuthError) {
       setErrorBanner(error.message);
-      setShowApiKeyModal(true);
-      return error.message;
+      return { message: error.message, fatalBatchError: true };
     }
     const msg = error instanceof Error ? error.message : fallbackMessage;
     setErrorBanner(msg);
-    return msg;
+    return { message: msg, fatalBatchError: false };
   }
 
   async function executeStep(step: RunnerStepNumber) {
@@ -281,10 +289,12 @@ export default function App() {
     }
   }
 
-  async function handleGenerateSceneImage(scene: SceneBreakdown) {
+  async function handleGenerateSceneImage(
+    scene: SceneBreakdown
+  ): Promise<{ ok: boolean; fatalBatchError: boolean }> {
     if (!apiKey.trim()) {
       setShowApiKeyModal(true);
-      return;
+      return { ok: false, fatalBatchError: true };
     }
 
     setMediaState((prev) => ({
@@ -322,8 +332,12 @@ Framing: 9:16 vertical composition, clean negative space at bottom for lower-thi
           },
         };
       });
+      return { ok: true, fatalBatchError: false };
     } catch (error) {
-      const msg = handleMediaError(error, `Scene ${scene.sceneNumber} image failed.`);
+      const { message, fatalBatchError } = handleMediaError(
+        error,
+        `Scene ${scene.sceneNumber} image failed.`
+      );
       setMediaState((prev) => ({
         ...prev,
         sceneImages: {
@@ -331,10 +345,11 @@ Framing: 9:16 vertical composition, clean negative space at bottom for lower-thi
           [scene.sceneNumber]: {
             status: 'error',
             objectUrl: prev.sceneImages[scene.sceneNumber]?.objectUrl || null,
-            error: msg,
+            error: message,
           },
         },
       }));
+      return { ok: false, fatalBatchError };
     }
   }
 
@@ -359,19 +374,39 @@ Framing: 9:16 vertical composition, clean negative space at bottom for lower-thi
       return { ...prev, sceneImages: next };
     });
 
-    for (const scene of missingScenes) {
-      try {
-        await handleGenerateSceneImage(scene);
-      } catch {
+    for (let i = 0; i < missingScenes.length; i++) {
+      const scene = missingScenes[i];
+      const result = await handleGenerateSceneImage(scene);
+      if (result.fatalBatchError) {
+        const remaining = missingScenes.slice(i + 1);
+        if (remaining.length > 0) {
+          setMediaState((prev) => {
+            const next = { ...prev.sceneImages };
+            for (const rem of remaining) {
+              if (next[rem.sceneNumber]?.status === 'queued') {
+                next[rem.sceneNumber] = {
+                  status: 'idle',
+                  objectUrl: next[rem.sceneNumber]?.objectUrl || null,
+                };
+              }
+            }
+            return { ...prev, sceneImages: next };
+          });
+        }
         break;
+      }
+      if (i < missingScenes.length - 1) {
+        await sleep(BATCH_THROTTLE_MS);
       }
     }
   }
 
-  async function handleGenerateSceneAudio(scene: SceneBreakdown) {
+  async function handleGenerateSceneAudio(
+    scene: SceneBreakdown
+  ): Promise<{ ok: boolean; fatalBatchError: boolean }> {
     if (!apiKey.trim()) {
       setShowApiKeyModal(true);
-      return;
+      return { ok: false, fatalBatchError: true };
     }
 
     setMediaState((prev) => ({
@@ -404,8 +439,12 @@ Framing: 9:16 vertical composition, clean negative space at bottom for lower-thi
           },
         };
       });
+      return { ok: true, fatalBatchError: false };
     } catch (error) {
-      const msg = handleMediaError(error, `Scene ${scene.sceneNumber} voiceover failed.`);
+      const { message, fatalBatchError } = handleMediaError(
+        error,
+        `Scene ${scene.sceneNumber} voiceover failed.`
+      );
       setMediaState((prev) => ({
         ...prev,
         sceneAudios: {
@@ -413,10 +452,11 @@ Framing: 9:16 vertical composition, clean negative space at bottom for lower-thi
           [scene.sceneNumber]: {
             status: 'error',
             objectUrl: prev.sceneAudios[scene.sceneNumber]?.objectUrl || null,
-            error: msg,
+            error: message,
           },
         },
       }));
+      return { ok: false, fatalBatchError };
     }
   }
 
@@ -441,18 +481,42 @@ Framing: 9:16 vertical composition, clean negative space at bottom for lower-thi
       return { ...prev, sceneAudios: next };
     });
 
-    for (const scene of missing) {
-      await handleGenerateSceneAudio(scene);
+    for (let i = 0; i < missing.length; i++) {
+      const scene = missing[i];
+      const result = await handleGenerateSceneAudio(scene);
+      if (result.fatalBatchError) {
+        const remaining = missing.slice(i + 1);
+        if (remaining.length > 0) {
+          setMediaState((prev) => {
+            const next = { ...prev.sceneAudios };
+            for (const rem of remaining) {
+              if (next[rem.sceneNumber]?.status === 'queued') {
+                next[rem.sceneNumber] = {
+                  status: 'idle',
+                  objectUrl: next[rem.sceneNumber]?.objectUrl || null,
+                };
+              }
+            }
+            return { ...prev, sceneAudios: next };
+          });
+        }
+        break;
+      }
+      if (i < missing.length - 1) {
+        await sleep(BATCH_THROTTLE_MS);
+      }
     }
   }
 
-  async function handleGenerateComicPanel(panelNumber: number) {
+  async function handleGenerateComicPanel(
+    panelNumber: number
+  ): Promise<{ ok: boolean; fatalBatchError: boolean }> {
     if (!apiKey.trim()) {
       setShowApiKeyModal(true);
-      return;
+      return { ok: false, fatalBatchError: true };
     }
     const panel = draft.step4?.panels.find((p) => p.panelNumber === panelNumber);
-    if (!panel) return;
+    if (!panel) return { ok: false, fatalBatchError: false };
 
     setMediaState((prev) => ({
       ...prev,
@@ -493,8 +557,12 @@ Clean comic artwork without embedded speech bubbles or watermarks.`;
           },
         };
       });
+      return { ok: true, fatalBatchError: false };
     } catch (error) {
-      const msg = handleMediaError(error, `Panel ${panelNumber} generation failed.`);
+      const { message, fatalBatchError } = handleMediaError(
+        error,
+        `Panel ${panelNumber} generation failed.`
+      );
       setMediaState((prev) => ({
         ...prev,
         comicPanels: {
@@ -502,10 +570,11 @@ Clean comic artwork without embedded speech bubbles or watermarks.`;
           [panelNumber]: {
             status: 'error',
             objectUrl: prev.comicPanels[panelNumber]?.objectUrl || null,
-            error: msg,
+            error: message,
           },
         },
       }));
+      return { ok: false, fatalBatchError };
     }
   }
 
@@ -531,8 +600,30 @@ Clean comic artwork without embedded speech bubbles or watermarks.`;
       return { ...prev, comicPanels: next };
     });
 
-    for (const panel of missing) {
-      await handleGenerateComicPanel(panel.panelNumber);
+    for (let i = 0; i < missing.length; i++) {
+      const panel = missing[i];
+      const result = await handleGenerateComicPanel(panel.panelNumber);
+      if (result.fatalBatchError) {
+        const remaining = missing.slice(i + 1);
+        if (remaining.length > 0) {
+          setMediaState((prev) => {
+            const next = { ...prev.comicPanels };
+            for (const rem of remaining) {
+              if (next[rem.panelNumber]?.status === 'queued') {
+                next[rem.panelNumber] = {
+                  status: 'idle',
+                  objectUrl: next[rem.panelNumber]?.objectUrl || null,
+                };
+              }
+            }
+            return { ...prev, comicPanels: next };
+          });
+        }
+        break;
+      }
+      if (i < missing.length - 1) {
+        await sleep(BATCH_THROTTLE_MS);
+      }
     }
   }
 
@@ -726,16 +817,32 @@ Clean comic artwork without embedded speech bubbles or watermarks.`;
         {errorBanner && (
           <div
             role="alert"
-            className="mb-6 bg-red-500/10 border border-red-500/40 rounded-xl px-4 py-3 text-xs text-red-200 flex items-center justify-between gap-4"
+            className="mb-6 bg-red-500/10 border border-red-500/40 rounded-xl px-4 py-3 text-xs text-red-200 flex flex-wrap items-center justify-between gap-3"
           >
-            <span>{errorBanner}</span>
-            <button
-              type="button"
-              onClick={() => setErrorBanner(null)}
-              className="text-red-300 hover:text-white cursor-pointer shrink-0"
-            >
-              Dismiss
-            </button>
+            <span className="flex-1 min-w-[240px]">{errorBanner}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowApiKeyModal(true)}
+                className="px-2.5 py-1 rounded-md bg-red-500/20 hover:bg-red-500/30 text-red-100 font-medium cursor-pointer whitespace-nowrap"
+              >
+                Update API Key
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenRawJsonFallback}
+                className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium cursor-pointer whitespace-nowrap"
+              >
+                Raw JSON Export
+              </button>
+              <button
+                type="button"
+                onClick={() => setErrorBanner(null)}
+                className="text-red-300 hover:text-white cursor-pointer px-1"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
 

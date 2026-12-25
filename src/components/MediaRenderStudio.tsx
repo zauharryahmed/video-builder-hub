@@ -23,14 +23,14 @@ interface MediaRenderStudioProps {
   mediaRule: PresetMediaRule;
   draft: StoryDraft;
   mediaState: PresetMediaState;
-  onGenerateSceneImage: (scene: SceneBreakdown) => Promise<void>;
-  onGenerateAllSceneImages: () => Promise<void>;
-  onGenerateSceneAudio: (scene: SceneBreakdown) => Promise<void>;
-  onGenerateAllSceneAudios: () => Promise<void>;
-  onGenerateComicPanel: (panelNumber: number) => Promise<void>;
-  onGenerateAllComicPanels: () => Promise<void>;
-  onRenderVideo: () => Promise<void>;
-  onRenderComicSheet: () => Promise<void>;
+  onGenerateSceneImage: (scene: SceneBreakdown) => Promise<unknown>;
+  onGenerateAllSceneImages: () => Promise<unknown>;
+  onGenerateSceneAudio: (scene: SceneBreakdown) => Promise<unknown>;
+  onGenerateAllSceneAudios: () => Promise<unknown>;
+  onGenerateComicPanel: (panelNumber: number) => Promise<unknown>;
+  onGenerateAllComicPanels: () => Promise<unknown>;
+  onRenderVideo: () => Promise<unknown>;
+  onRenderComicSheet: () => Promise<unknown>;
   onPreviewScene: (sceneNumber: number) => void;
   onOpenRawJsonFallback: () => void;
 }
