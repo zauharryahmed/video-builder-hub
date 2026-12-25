@@ -1,6 +1,12 @@
 import { useState } from 'react';
 import { ChevronLeft, ChevronRight, Pause, Play, Volume2, Video } from 'lucide-react';
-import type { ComicPanel, PageProfile, SceneBreakdown } from '../types/studio';
+import { getPresetMediaRule } from '../config/presetMediaRules';
+import type {
+  ComicPanel,
+  MediaAssetState,
+  PageProfile,
+  SceneBreakdown,
+} from '../types/studio';
 
 interface PreviewStageProps {
   profile: PageProfile;
@@ -9,6 +15,8 @@ interface PreviewStageProps {
   activeSceneIndex: number;
   onSelectSceneIndex: (index: number) => void;
   panels: ComicPanel[];
+  sceneImages?: Record<number, MediaAssetState>;
+  comicPanels?: Record<number, MediaAssetState>;
 }
 
 export function PreviewStage({
@@ -18,16 +26,22 @@ export function PreviewStage({
   activeSceneIndex,
   onSelectSceneIndex,
   panels,
+  sceneImages = {},
+  comicPanels = {},
 }: PreviewStageProps) {
   const [mode, setMode] = useState<'video' | 'comic'>('video');
   const [isPlaying, setIsPlaying] = useState(true);
 
+  const mediaRule = getPresetMediaRule(profile);
   const activeScene = scenes[activeSceneIndex] || null;
-  const watermarkOpacity = Math.min(1, Math.max(0.05, profile.watermarkOpacity / 100));
+  const activeSceneImageUrl = activeScene
+    ? sceneImages[activeScene.sceneNumber]?.objectUrl || null
+    : null;
+  const watermarkOpacity = mediaRule.watermark.opacity;
 
   const fallbackPanels: ComicPanel[] = Array.from({ length: 6 }, (_, i) => ({
     panelNumber: i + 1,
-    visualPrompt: `Panel ${i + 1} (${profile.visualStyle})`,
+    visualPrompt: panels[i]?.visualPrompt || `Panel ${i + 1} (${mediaRule.styleName})`,
     captionOrDialogue:
       panels[i]?.captionOrDialogue ||
       (scenes[i * 2]?.subtitles ? scenes[i * 2].subtitles : `Beat ${i + 1} preview`),
@@ -41,7 +55,9 @@ export function PreviewStage({
         <div>
           <h2 className="font-display text-sm font-semibold text-white">Layer Preview</h2>
           <p className="text-xs text-slate-400 tabular-nums">
-            {mode === 'video' ? '9:16 Vertical (720×1280)' : '4:5 Comic Sheet (6-Panel)'}
+            {mode === 'video'
+              ? `${mediaRule.videoAspectRatio} Vertical (${mediaRule.videoResolution.width}×${mediaRule.videoResolution.height})`
+              : `${mediaRule.comicAspectRatio} Comic Sheet (6-Panel)`}
           </p>
         </div>
 
@@ -74,78 +90,116 @@ export function PreviewStage({
       {mode === 'video' ? (
         <div className="space-y-3">
           <div className="relative mx-auto w-full max-w-[310px] aspect-[9/16] rounded-xl overflow-hidden border border-slate-700/80 bg-[#080C14]">
-            {/* Layer 1: Static Scene Placeholder + Subtle Pan/Zoom/Drift */}
-            <div
-              className={`absolute inset-0 ${
-                isPlaying ? 'animate-scene-drift' : ''
-              }`}
-            >
-              <div className="absolute inset-0 bg-gradient-to-b from-slate-800/70 via-[#0E1726] to-[#070B12]" />
-              {/* Vector-styled compositional stage lines */}
-              <svg
-                viewBox="0 0 360 640"
-                className="w-full h-full opacity-35"
+            {/* Layer 1: Generated Scene Image OR Static Scene Placeholder + Pan/Zoom/Drift */}
+            <div className={`absolute inset-0 ${isPlaying ? 'animate-scene-drift' : ''}`}>
+              {activeSceneImageUrl ? (
+                <img
+                  src={activeSceneImageUrl}
+                  alt={`Scene ${activeScene?.sceneNumber || 1}`}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <>
+                  <div className="absolute inset-0 bg-gradient-to-b from-slate-800/70 via-[#0E1726] to-[#070B12]" />
+                  <svg
+                    viewBox="0 0 360 640"
+                    className="w-full h-full opacity-35"
+                    aria-hidden="true"
+                  >
+                    <circle
+                      cx="180"
+                      cy="210"
+                      r="96"
+                      fill="none"
+                      stroke="#60A5FA"
+                      strokeWidth="1.5"
+                    />
+                    <circle
+                      cx="180"
+                      cy="210"
+                      r="56"
+                      fill="none"
+                      stroke="#94A3B8"
+                      strokeWidth="1"
+                      strokeDasharray="4 4"
+                    />
+                    <path d="M0 440 Q180 390 360 440 L360 640 L0 640 Z" fill="#1E293B" />
+                    <line x1="24" y1="90" x2="336" y2="90" stroke="#334155" strokeWidth="1" />
+                    <line x1="24" y1="530" x2="336" y2="530" stroke="#334155" strokeWidth="1" />
+                  </svg>
+
+                  <div className="absolute inset-x-5 top-10 space-y-2">
+                    <p className="text-[11px] font-mono text-blue-300/90 tabular-nums">
+                      {activeScene
+                        ? `Scene ${activeScene.sceneNumber} / ${scenes.length} · ${activeScene.durationSeconds}s`
+                        : `Scene 1 · ${mediaRule.styleName}`}
+                    </p>
+                    <h3 className="font-display text-sm font-semibold text-white leading-snug">
+                      {storyTitle || profile.name}
+                    </h3>
+                    <p className="text-xs text-slate-300 leading-relaxed line-clamp-5">
+                      {activeScene
+                        ? activeScene.visualAction
+                        : 'Run Step 1 and Step 2 to populate live scene visual cues, narration, and motion prompts inside this 9:16 stage.'}
+                    </p>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Layer 2: Preset-Scoped Watermark Overlay */}
+            {mediaRule.watermark.videoMode !== 'none' && mediaRule.watermark.text && (
+              <div
+                className={`pointer-events-none absolute inset-0 overflow-hidden flex ${
+                  mediaRule.watermark.videoMode === 'vertical-loop'
+                    ? 'items-center justify-center'
+                    : 'items-end justify-center pb-24'
+                }`}
                 aria-hidden="true"
               >
-                <circle cx="180" cy="210" r="96" fill="none" stroke="#60A5FA" strokeWidth="1.5" />
-                <circle cx="180" cy="210" r="56" fill="none" stroke="#94A3B8" strokeWidth="1" strokeDasharray="4 4" />
-                <path d="M0 440 Q180 390 360 440 L360 640 L0 640 Z" fill="#1E293B" />
-                <line x1="24" y1="90" x2="336" y2="90" stroke="#334155" strokeWidth="1" />
-                <line x1="24" y1="530" x2="336" y2="530" stroke="#334155" strokeWidth="1" />
-              </svg>
-
-              <div className="absolute inset-x-5 top-10 space-y-2">
-                <p className="text-[11px] font-mono text-blue-300/90 tabular-nums">
-                  {activeScene
-                    ? `Scene ${activeScene.sceneNumber} / ${scenes.length} · ${activeScene.durationSeconds}s`
-                    : `Scene 1 · ${profile.visualStyle}`}
-                </p>
-                <h3 className="font-display text-sm font-semibold text-white leading-snug">
-                  {storyTitle || profile.name}
-                </h3>
-                <p className="text-xs text-slate-300 leading-relaxed line-clamp-5">
-                  {activeScene
-                    ? activeScene.visualAction
-                    : 'Run Step 1 and Step 2 to populate live scene visual cues, narration, and motion prompts inside this 9:16 stage.'}
-                </p>
+                {mediaRule.watermark.videoMode === 'vertical-loop' ? (
+                  <div
+                    className={`w-full h-full flex flex-col items-center justify-around ${
+                      isPlaying ? 'animate-watermark-loop' : ''
+                    }`}
+                    style={{ opacity: watermarkOpacity }}
+                  >
+                    <span className="font-display text-xl font-bold tracking-[0.22em] text-white uppercase -rotate-12 whitespace-nowrap">
+                      {mediaRule.watermark.text}
+                    </span>
+                    <span className="font-display text-xl font-bold tracking-[0.22em] text-white uppercase -rotate-12 whitespace-nowrap">
+                      {mediaRule.watermark.text}
+                    </span>
+                  </div>
+                ) : (
+                  <span
+                    className="font-display text-xs font-semibold tracking-widest text-white uppercase"
+                    style={{ opacity: watermarkOpacity }}
+                  >
+                    {mediaRule.watermark.text}
+                  </span>
+                )}
               </div>
-            </div>
-
-            {/* Layer 2: Animated Continuous Vertical Looping Watermark (Bottom-to-Top) */}
-            <div
-              className="pointer-events-none absolute inset-0 overflow-hidden flex items-center justify-center"
-              aria-hidden="true"
-            >
-              <div
-                className={`w-full h-full flex flex-col items-center justify-around ${
-                  isPlaying ? 'animate-watermark-loop' : ''
-                }`}
-                style={{ opacity: watermarkOpacity }}
-              >
-                <span className="font-display text-xl font-bold tracking-[0.22em] text-white uppercase -rotate-12 whitespace-nowrap">
-                  {profile.watermarkText}
-                </span>
-                <span className="font-display text-xl font-bold tracking-[0.22em] text-white uppercase -rotate-12 whitespace-nowrap">
-                  {profile.watermarkText}
-                </span>
-              </div>
-            </div>
+            )}
 
             {/* Layer 3: Safe Lower-Third Subtitle Pill */}
-            <div className="absolute inset-x-4 bottom-12 flex justify-center pointer-events-none">
-              <div className="bg-black/80 backdrop-blur-xs border border-white/15 rounded-lg px-3.5 py-2 text-center max-w-[92%]">
-                <p className="text-xs font-semibold text-white leading-snug">
-                  {activeScene
-                    ? activeScene.subtitles || activeScene.narration
-                    : 'Synced lower-third subtitle preview appears here.'}
-                </p>
+            {mediaRule.subtitleRule.enabled && (
+              <div className="absolute inset-x-4 bottom-12 flex justify-center pointer-events-none">
+                <div className="bg-black/80 backdrop-blur-xs border border-white/15 rounded-lg px-3.5 py-2 text-center max-w-[92%]">
+                  <p className="text-xs font-semibold text-white leading-snug">
+                    {activeScene
+                      ? activeScene.subtitles || activeScene.narration
+                      : 'Synced lower-third subtitle preview appears here.'}
+                  </p>
+                </div>
               </div>
-            </div>
+            )}
 
             {/* Safe Margin Bottom Label */}
             <div className="absolute inset-x-0 bottom-3 text-center pointer-events-none">
               <span className="text-[10px] font-mono text-slate-400/80">
-                720×1280 Safe Zone &middot; {profile.watermarkOpacity}% Loop
+                {mediaRule.videoResolution.width}×{mediaRule.videoResolution.height} Safe Zone
+                &middot; {Math.round(watermarkOpacity * 100)}%
               </span>
             </div>
           </div>
@@ -205,42 +259,65 @@ export function PreviewStage({
         </div>
       ) : (
         <div className="space-y-3">
-          {/* 4:5 6-Panel Comic Preview with Static Diagonal Center Watermark */}
+          {/* 4:5 6-Panel Comic Preview with Preset-Scoped Watermark */}
           <div className="relative mx-auto w-full max-w-[310px] aspect-[4/5] rounded-xl overflow-hidden border border-slate-700/80 bg-[#080C14] p-2.5">
             <div className="grid grid-cols-2 grid-rows-3 gap-2 w-full h-full">
-              {displayPanels.map((panel) => (
-                <div
-                  key={panel.panelNumber}
-                  className="relative bg-[#131B2B] border border-slate-700/70 rounded-md p-2 flex flex-col justify-between overflow-hidden"
-                >
-                  <span className="text-[10px] font-mono text-blue-400 tabular-nums">
-                    P{panel.panelNumber}
-                  </span>
-                  <p className="text-[10px] text-slate-300 line-clamp-2 leading-tight">
-                    {panel.visualPrompt}
-                  </p>
-                  <div className="bg-white/95 text-slate-900 rounded px-1.5 py-0.5 text-[10px] font-medium leading-tight line-clamp-2">
-                    {panel.captionOrDialogue}
+              {displayPanels.map((panel) => {
+                const panelImgUrl = comicPanels[panel.panelNumber]?.objectUrl || null;
+                return (
+                  <div
+                    key={panel.panelNumber}
+                    className="relative bg-[#131B2B] border border-slate-700/70 rounded-md p-2 flex flex-col justify-between overflow-hidden"
+                  >
+                    {panelImgUrl && (
+                      <img
+                        src={panelImgUrl}
+                        alt={`Panel ${panel.panelNumber}`}
+                        className="absolute inset-0 w-full h-full object-cover"
+                      />
+                    )}
+                    <span className="relative z-10 text-[10px] font-mono text-blue-300 bg-black/60 px-1 rounded w-fit tabular-nums">
+                      P{panel.panelNumber}
+                    </span>
+                    {!panelImgUrl && (
+                      <p className="relative z-10 text-[10px] text-slate-300 line-clamp-2 leading-tight">
+                        {panel.visualPrompt}
+                      </p>
+                    )}
+                    <div className="relative z-10 bg-white/95 text-slate-900 rounded px-1.5 py-0.5 text-[10px] font-medium leading-tight line-clamp-2">
+                      {panel.captionOrDialogue}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
-            {/* Static Diagonal Center Watermark */}
-            <div
-              className="pointer-events-none absolute inset-0 flex items-center justify-center"
-              style={{ opacity: watermarkOpacity }}
-              aria-hidden="true"
-            >
-              <span className="font-display text-2xl font-bold tracking-[0.2em] text-white uppercase -rotate-30 whitespace-nowrap">
-                {profile.watermarkText}
-              </span>
-            </div>
+            {mediaRule.watermark.comicMode !== 'none' && mediaRule.watermark.text && (
+              <div
+                className={`pointer-events-none absolute inset-0 flex ${
+                  mediaRule.watermark.comicMode === 'diagonal-center'
+                    ? 'items-center justify-center'
+                    : 'items-end justify-end p-3'
+                }`}
+                style={{ opacity: watermarkOpacity }}
+                aria-hidden="true"
+              >
+                <span
+                  className={`font-display font-bold tracking-[0.2em] text-white uppercase whitespace-nowrap ${
+                    mediaRule.watermark.comicMode === 'diagonal-center'
+                      ? 'text-2xl -rotate-30'
+                      : 'text-xs'
+                  }`}
+                >
+                  {mediaRule.watermark.text}
+                </span>
+              </div>
+            )}
           </div>
 
           <p className="text-xs text-slate-400 text-center">
-            {profile.comicWatermarkStyle} &middot; {profile.watermarkOpacity}% opacity &middot;{' '}
-            {profile.visualStyle}
+            {profile.comicWatermarkStyle} &middot; {Math.round(watermarkOpacity * 100)}% opacity
+            &middot; {mediaRule.styleName}
           </p>
         </div>
       )}

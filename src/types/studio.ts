@@ -87,3 +87,30 @@ export interface StoryDraft {
 }
 
 export type RunnerStepNumber = 1 | 2 | 3 | 4;
+
+export type MediaJobStatus = 'idle' | 'queued' | 'generating' | 'done' | 'error';
+
+export interface MediaAssetState {
+  status: MediaJobStatus;
+  objectUrl: string | null;
+  error?: string;
+}
+
+export interface PresetMediaState {
+  sceneImages: Record<number, MediaAssetState>;
+  sceneAudios: Record<number, MediaAssetState>;
+  comicPanels: Record<number, MediaAssetState>;
+  renderedVideo: {
+    status: MediaJobStatus;
+    objectUrl: string | null;
+    mimeType: string | null;
+    fileExtension: 'mp4' | 'webm';
+    progressPct: number;
+    error?: string;
+  };
+  renderedComicSheet: {
+    status: MediaJobStatus;
+    objectUrl: string | null;
+    error?: string;
+  };
+}

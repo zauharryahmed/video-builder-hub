@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,10 +9,12 @@ import {
 } from 'lucide-react';
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { LoginGate } from './components/LoginGate';
+import { MediaRenderStudio } from './components/MediaRenderStudio';
 import { PagePresetManager } from './components/PagePresetManager';
 import { PreviewStage } from './components/PreviewStage';
 import { StepOutputs } from './components/StepOutputs';
 import { WorkspaceHeader, type WorkspaceTab } from './components/WorkspaceHeader';
+import { getPresetMediaRule } from './config/presetMediaRules';
 import { onAuthStateChanged, auth, signOutAccount, type User } from './lib/firebase';
 import {
   createEmptyDraft,
@@ -31,12 +33,35 @@ import {
   runStep3Scenes9To16,
   runStep4ComicAndSocial,
 } from './services/geminiRunner';
+import { generatePresetImageBlobUrl, generateSceneTtsBlobUrl } from './services/mediaClient';
+import { renderComicSheetBlobUrl, renderStoryVideoBlobUrl } from './services/videoRenderer';
 import type {
   GeminiModelId,
   PageProfile,
+  PresetMediaState,
   RunnerStepNumber,
+  SceneBreakdown,
   StoryDraft,
 } from './types/studio';
+
+function createInitialMediaState(): PresetMediaState {
+  return {
+    sceneImages: {},
+    sceneAudios: {},
+    comicPanels: {},
+    renderedVideo: {
+      status: 'idle',
+      objectUrl: null,
+      mimeType: null,
+      fileExtension: 'webm',
+      progressPct: 0,
+    },
+    renderedComicSheet: {
+      status: 'idle',
+      objectUrl: null,
+    },
+  };
+}
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -47,6 +72,10 @@ export default function App() {
 
   const [profiles, setProfiles] = useState<PageProfile[]>(() => loadPageProfiles());
   const [draft, setDraft] = useState<StoryDraft>(() => loadDraft());
+
+  // Media assets (Blob object URLs) live ONLY in memory state, never in localStorage
+  const [mediaState, setMediaState] = useState<PresetMediaState>(() => createInitialMediaState());
+  const stepOutputsRef = useRef<HTMLDivElement | null>(null);
 
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('builder');
   const [outputTab, setOutputTab] = useState<RunnerStepNumber>(1);
@@ -97,7 +126,7 @@ export default function App() {
 
   const activeProfile =
     profiles.find((p) => p.id === draft.selectedProfileId) || profiles[0];
-
+  const activeMediaRule = getPresetMediaRule(activeProfile);
   const allScenes = [...(draft.step2 || []), ...(draft.step3 || [])];
 
   function handleSaveApiKey(nextKey: string) {
@@ -135,10 +164,28 @@ export default function App() {
       ...createEmptyDraft(prev.selectedProfileId),
       selectedModel: prev.selectedModel,
     }));
+    setMediaState(createInitialMediaState());
     setOutputTab(1);
     setActiveSceneIndex(0);
     setRateLimitAlert(null);
     setErrorBanner(null);
+  }
+
+  function handleMediaError(error: unknown, fallbackMessage: string): string {
+    if (error instanceof GeminiRateLimitError) {
+      setRateLimitAlert(
+        `${error.message} — Completed steps and assets are preserved. Switch Google Accounts or use Raw JSON & prompt export below.`
+      );
+      return error.message;
+    }
+    if (error instanceof GeminiAuthError) {
+      setErrorBanner(error.message);
+      setShowApiKeyModal(true);
+      return error.message;
+    }
+    const msg = error instanceof Error ? error.message : fallbackMessage;
+    setErrorBanner(msg);
+    return msg;
   }
 
   async function executeStep(step: RunnerStepNumber) {
@@ -171,6 +218,7 @@ export default function App() {
           step3: null,
           step4: null,
         }));
+        setMediaState(createInitialMediaState());
         setOutputTab(1);
         setActiveSceneIndex(0);
       } else if (step === 2) {
@@ -227,20 +275,365 @@ export default function App() {
         setOutputTab(4);
       }
     } catch (error) {
-      if (error instanceof GeminiRateLimitError) {
-        setRateLimitAlert(
-          `${error.message} — Completed steps are preserved in your draft. Switch Google Accounts to continue with another saved Gemini API key.`
-        );
-      } else if (error instanceof GeminiAuthError) {
-        setErrorBanner(error.message);
-        setShowApiKeyModal(true);
-      } else {
-        setErrorBanner(
-          error instanceof Error ? error.message : 'Failed to execute Gemini step.'
-        );
-      }
+      handleMediaError(error, 'Failed to execute Gemini step.');
     } finally {
       setRunningStep(null);
+    }
+  }
+
+  async function handleGenerateSceneImage(scene: SceneBreakdown) {
+    if (!apiKey.trim()) {
+      setShowApiKeyModal(true);
+      return;
+    }
+
+    setMediaState((prev) => ({
+      ...prev,
+      sceneImages: {
+        ...prev.sceneImages,
+        [scene.sceneNumber]: {
+          status: 'generating',
+          objectUrl: prev.sceneImages[scene.sceneNumber]?.objectUrl || null,
+        },
+      },
+    }));
+
+    const fullPrompt = `${activeMediaRule.promptStyleDirective}
+Scene Action: ${scene.visualAction}
+Character Consistency: ${scene.characterBibleRef}
+Framing: 9:16 vertical composition, clean negative space at bottom for lower-third captions, no embedded text or watermarks.`;
+
+    try {
+      const objectUrl = await generatePresetImageBlobUrl({
+        apiKey,
+        prompt: fullPrompt,
+        aspectRatio: activeMediaRule.videoAspectRatio,
+        model: activeMediaRule.imageModel,
+      });
+
+      setMediaState((prev) => {
+        const previousUrl = prev.sceneImages[scene.sceneNumber]?.objectUrl;
+        if (previousUrl) URL.revokeObjectURL(previousUrl);
+        return {
+          ...prev,
+          sceneImages: {
+            ...prev.sceneImages,
+            [scene.sceneNumber]: { status: 'done', objectUrl },
+          },
+        };
+      });
+    } catch (error) {
+      const msg = handleMediaError(error, `Scene ${scene.sceneNumber} image failed.`);
+      setMediaState((prev) => ({
+        ...prev,
+        sceneImages: {
+          ...prev.sceneImages,
+          [scene.sceneNumber]: {
+            status: 'error',
+            objectUrl: prev.sceneImages[scene.sceneNumber]?.objectUrl || null,
+            error: msg,
+          },
+        },
+      }));
+    }
+  }
+
+  async function handleGenerateAllSceneImages() {
+    if (!apiKey.trim()) {
+      setShowApiKeyModal(true);
+      return;
+    }
+    const missingScenes = allScenes.filter(
+      (s) => mediaState.sceneImages[s.sceneNumber]?.status !== 'done'
+    );
+    if (missingScenes.length === 0) return;
+
+    setMediaState((prev) => {
+      const next = { ...prev.sceneImages };
+      for (const s of missingScenes) {
+        next[s.sceneNumber] = {
+          status: 'queued',
+          objectUrl: next[s.sceneNumber]?.objectUrl || null,
+        };
+      }
+      return { ...prev, sceneImages: next };
+    });
+
+    for (const scene of missingScenes) {
+      try {
+        await handleGenerateSceneImage(scene);
+      } catch {
+        break;
+      }
+    }
+  }
+
+  async function handleGenerateSceneAudio(scene: SceneBreakdown) {
+    if (!apiKey.trim()) {
+      setShowApiKeyModal(true);
+      return;
+    }
+
+    setMediaState((prev) => ({
+      ...prev,
+      sceneAudios: {
+        ...prev.sceneAudios,
+        [scene.sceneNumber]: {
+          status: 'generating',
+          objectUrl: prev.sceneAudios[scene.sceneNumber]?.objectUrl || null,
+        },
+      },
+    }));
+
+    try {
+      const objectUrl = await generateSceneTtsBlobUrl({
+        apiKey,
+        text: scene.narration,
+        style: scene.voiceBibleRef || activeProfile.toneDefault,
+        voice: activeMediaRule.ttsVoice,
+      });
+
+      setMediaState((prev) => {
+        const previousUrl = prev.sceneAudios[scene.sceneNumber]?.objectUrl;
+        if (previousUrl) URL.revokeObjectURL(previousUrl);
+        return {
+          ...prev,
+          sceneAudios: {
+            ...prev.sceneAudios,
+            [scene.sceneNumber]: { status: 'done', objectUrl },
+          },
+        };
+      });
+    } catch (error) {
+      const msg = handleMediaError(error, `Scene ${scene.sceneNumber} voiceover failed.`);
+      setMediaState((prev) => ({
+        ...prev,
+        sceneAudios: {
+          ...prev.sceneAudios,
+          [scene.sceneNumber]: {
+            status: 'error',
+            objectUrl: prev.sceneAudios[scene.sceneNumber]?.objectUrl || null,
+            error: msg,
+          },
+        },
+      }));
+    }
+  }
+
+  async function handleGenerateAllSceneAudios() {
+    if (!apiKey.trim()) {
+      setShowApiKeyModal(true);
+      return;
+    }
+    const missing = allScenes.filter(
+      (s) => mediaState.sceneAudios[s.sceneNumber]?.status !== 'done'
+    );
+    if (missing.length === 0) return;
+
+    setMediaState((prev) => {
+      const next = { ...prev.sceneAudios };
+      for (const s of missing) {
+        next[s.sceneNumber] = {
+          status: 'queued',
+          objectUrl: next[s.sceneNumber]?.objectUrl || null,
+        };
+      }
+      return { ...prev, sceneAudios: next };
+    });
+
+    for (const scene of missing) {
+      await handleGenerateSceneAudio(scene);
+    }
+  }
+
+  async function handleGenerateComicPanel(panelNumber: number) {
+    if (!apiKey.trim()) {
+      setShowApiKeyModal(true);
+      return;
+    }
+    const panel = draft.step4?.panels.find((p) => p.panelNumber === panelNumber);
+    if (!panel) return;
+
+    setMediaState((prev) => ({
+      ...prev,
+      comicPanels: {
+        ...prev.comicPanels,
+        [panelNumber]: {
+          status: 'generating',
+          objectUrl: prev.comicPanels[panelNumber]?.objectUrl || null,
+        },
+      },
+    }));
+
+    const characterRef =
+      draft.step1?.characterBible.map((c) => `${c.name}: ${c.lockedPromptBlock}`).join(' | ') ||
+      '';
+
+    const fullPrompt = `${activeMediaRule.promptStyleDirective}
+Comic Panel ${panel.panelNumber} (4:5 vertical framing): ${panel.visualPrompt}
+Character Consistency: ${characterRef}
+Clean comic artwork without embedded speech bubbles or watermarks.`;
+
+    try {
+      const objectUrl = await generatePresetImageBlobUrl({
+        apiKey,
+        prompt: fullPrompt,
+        aspectRatio: activeMediaRule.comicAspectRatio,
+        model: activeMediaRule.imageModel,
+      });
+
+      setMediaState((prev) => {
+        const previousUrl = prev.comicPanels[panelNumber]?.objectUrl;
+        if (previousUrl) URL.revokeObjectURL(previousUrl);
+        return {
+          ...prev,
+          comicPanels: {
+            ...prev.comicPanels,
+            [panelNumber]: { status: 'done', objectUrl },
+          },
+        };
+      });
+    } catch (error) {
+      const msg = handleMediaError(error, `Panel ${panelNumber} generation failed.`);
+      setMediaState((prev) => ({
+        ...prev,
+        comicPanels: {
+          ...prev.comicPanels,
+          [panelNumber]: {
+            status: 'error',
+            objectUrl: prev.comicPanels[panelNumber]?.objectUrl || null,
+            error: msg,
+          },
+        },
+      }));
+    }
+  }
+
+  async function handleGenerateAllComicPanels() {
+    if (!apiKey.trim()) {
+      setShowApiKeyModal(true);
+      return;
+    }
+    const panels = draft.step4?.panels || [];
+    const missing = panels.filter(
+      (p) => mediaState.comicPanels[p.panelNumber]?.status !== 'done'
+    );
+    if (missing.length === 0) return;
+
+    setMediaState((prev) => {
+      const next = { ...prev.comicPanels };
+      for (const p of missing) {
+        next[p.panelNumber] = {
+          status: 'queued',
+          objectUrl: next[p.panelNumber]?.objectUrl || null,
+        };
+      }
+      return { ...prev, comicPanels: next };
+    });
+
+    for (const panel of missing) {
+      await handleGenerateComicPanel(panel.panelNumber);
+    }
+  }
+
+  async function handleRenderVideo() {
+    setMediaState((prev) => ({
+      ...prev,
+      renderedVideo: {
+        ...prev.renderedVideo,
+        status: 'generating',
+        progressPct: 1,
+        error: undefined,
+      },
+    }));
+
+    try {
+      const result = await renderStoryVideoBlobUrl({
+        scenes: allScenes,
+        sceneImages: mediaState.sceneImages,
+        sceneAudios: mediaState.sceneAudios,
+        rule: activeMediaRule,
+        onProgress: (pct) => {
+          setMediaState((prev) => ({
+            ...prev,
+            renderedVideo: {
+              ...prev.renderedVideo,
+              progressPct: pct,
+            },
+          }));
+        },
+      });
+
+      setMediaState((prev) => {
+        if (prev.renderedVideo.objectUrl) {
+          URL.revokeObjectURL(prev.renderedVideo.objectUrl);
+        }
+        return {
+          ...prev,
+          renderedVideo: {
+            status: 'done',
+            objectUrl: result.objectUrl,
+            mimeType: result.mimeType,
+            fileExtension: result.fileExtension,
+            progressPct: 100,
+          },
+        };
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Video rendering failed.';
+      setMediaState((prev) => ({
+        ...prev,
+        renderedVideo: {
+          ...prev.renderedVideo,
+          status: 'error',
+          error: msg,
+        },
+      }));
+    }
+  }
+
+  async function handleRenderComicSheet() {
+    const panels = draft.step4?.panels || [];
+    if (panels.length === 0) return;
+
+    setMediaState((prev) => ({
+      ...prev,
+      renderedComicSheet: {
+        ...prev.renderedComicSheet,
+        status: 'generating',
+        error: undefined,
+      },
+    }));
+
+    try {
+      const objectUrl = await renderComicSheetBlobUrl({
+        panels,
+        comicPanels: mediaState.comicPanels,
+        rule: activeMediaRule,
+      });
+
+      setMediaState((prev) => {
+        if (prev.renderedComicSheet.objectUrl) {
+          URL.revokeObjectURL(prev.renderedComicSheet.objectUrl);
+        }
+        return {
+          ...prev,
+          renderedComicSheet: {
+            status: 'done',
+            objectUrl,
+          },
+        };
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Comic export failed.';
+      setMediaState((prev) => ({
+        ...prev,
+        renderedComicSheet: {
+          ...prev.renderedComicSheet,
+          status: 'error',
+          error: msg,
+        },
+      }));
     }
   }
 
@@ -249,6 +642,11 @@ export default function App() {
     if (idx >= 0) {
       setActiveSceneIndex(idx);
     }
+  }
+
+  function handleOpenRawJsonFallback() {
+    setOutputTab(allScenes.length > 0 ? 2 : 1);
+    stepOutputsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   const stepConfigs: Array<{
@@ -464,14 +862,15 @@ export default function App() {
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 pt-1">
                   <span>
-                    Style: <strong className="text-slate-200">{activeProfile.visualStyle}</strong>
+                    Style:{' '}
+                    <strong className="text-slate-200">{activeMediaRule.styleName}</strong>
                   </span>
                   <span>
                     Watermark:{' '}
                     <strong className="font-mono text-slate-200">
-                      {activeProfile.watermarkText}
+                      {activeMediaRule.watermark.text}
                     </strong>{' '}
-                    ({activeProfile.watermarkOpacity}%)
+                    ({Math.round(activeMediaRule.watermark.opacity * 100)}%)
                   </span>
                 </div>
               </section>
@@ -515,7 +914,9 @@ export default function App() {
                         ) : (
                           <>
                             <Play className="w-3.5 h-3.5" />
-                            <span>{cfg.done ? `Re-run Step ${cfg.step}` : `Run Step ${cfg.step}`}</span>
+                            <span>
+                              {cfg.done ? `Re-run Step ${cfg.step}` : `Run Step ${cfg.step}`}
+                            </span>
                           </>
                         )}
                       </button>
@@ -524,13 +925,33 @@ export default function App() {
                 })}
               </section>
 
-              {/* Step Output Inspector */}
-              <StepOutputs
+              {/* Preset-Scoped Media & Render Section */}
+              <MediaRenderStudio
+                profile={activeProfile}
+                mediaRule={activeMediaRule}
                 draft={draft}
-                activeTab={outputTab}
-                onSelectTab={setOutputTab}
+                mediaState={mediaState}
+                onGenerateSceneImage={handleGenerateSceneImage}
+                onGenerateAllSceneImages={handleGenerateAllSceneImages}
+                onGenerateSceneAudio={handleGenerateSceneAudio}
+                onGenerateAllSceneAudios={handleGenerateAllSceneAudios}
+                onGenerateComicPanel={handleGenerateComicPanel}
+                onGenerateAllComicPanels={handleGenerateAllComicPanels}
+                onRenderVideo={handleRenderVideo}
+                onRenderComicSheet={handleRenderComicSheet}
                 onPreviewScene={handlePreviewScene}
+                onOpenRawJsonFallback={handleOpenRawJsonFallback}
               />
+
+              {/* Step Output Inspector & Raw JSON Fallback */}
+              <div ref={stepOutputsRef}>
+                <StepOutputs
+                  draft={draft}
+                  activeTab={outputTab}
+                  onSelectTab={setOutputTab}
+                  onPreviewScene={handlePreviewScene}
+                />
+              </div>
             </div>
 
             {/* Right Sticky 9:16 / 4:5 Preview Column */}
@@ -542,6 +963,8 @@ export default function App() {
                 activeSceneIndex={activeSceneIndex}
                 onSelectSceneIndex={setActiveSceneIndex}
                 panels={draft.step4?.panels || []}
+                sceneImages={mediaState.sceneImages}
+                comicPanels={mediaState.comicPanels}
               />
             </div>
           </div>
