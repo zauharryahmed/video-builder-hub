@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   Code2,
   Download,
@@ -5,8 +6,15 @@ import {
   LayoutGrid,
   Loader2,
   Mic,
+  Square,
+  Volume2,
 } from 'lucide-react';
 import type { PresetMediaRule } from '../config/presetMediaRules';
+import {
+  isWebSpeechSupported,
+  speakSceneWithWebSpeech,
+  stopWebSpeech,
+} from '../services/localVoiceFallback';
 import type {
   MediaJobStatus,
   PageProfile,
@@ -21,25 +29,39 @@ interface MediaRenderStudioProps {
   draft: StoryDraft;
   mediaState: PresetMediaState;
   onGenerateSceneAudio: (scene: SceneBreakdown) => Promise<unknown>;
-  onGenerateAllSceneAudios: () => Promise<unknown>;
   onRenderVideo: () => Promise<unknown>;
   onRenderComicSheet: () => Promise<unknown>;
   onOpenRawJsonFallback: () => void;
 }
 
-function JobStatusLabel({ status }: { status: MediaJobStatus }) {
-  const styles: Record<MediaJobStatus, { text: string; cls: string }> = {
-    idle: { text: 'Vector Ready', cls: 'text-slate-400' },
-    queued: { text: 'Queued', cls: 'text-amber-300' },
-    generating: { text: 'Voicing', cls: 'text-blue-300' },
-    done: { text: 'Voiced', cls: 'text-emerald-300' },
-    error: { text: 'Error', cls: 'text-red-300' },
-  };
-  const cfg = styles[status];
+function AudioSourceBadge({
+  ttsStatus,
+  hasLocalTrack,
+}: {
+  ttsStatus: MediaJobStatus;
+  hasLocalTrack: boolean;
+}) {
+  if (ttsStatus === 'generating') {
+    return (
+      <span className="inline-flex items-center gap-1 text-[11px] font-mono text-blue-300">
+        <Loader2 className="w-3 h-3 animate-spin" />
+        <span>Gemini TTS...</span>
+      </span>
+    );
+  }
+  if (ttsStatus === 'done') {
+    return <span className="text-[11px] font-mono text-emerald-300">Gemini TTS Active</span>;
+  }
+  if (ttsStatus === 'error') {
+    return (
+      <span className="text-[11px] font-mono text-amber-300">
+        Local Fallback Ready
+      </span>
+    );
+  }
   return (
-    <span className={`inline-flex items-center gap-1 text-[11px] font-mono ${cfg.cls}`}>
-      {status === 'generating' && <Loader2 className="w-3 h-3 animate-spin" />}
-      <span>{cfg.text}</span>
+    <span className="text-[11px] font-mono text-slate-400">
+      {hasLocalTrack ? 'Local Track Ready' : 'Vector Ready'}
     </span>
   );
 }
@@ -50,11 +72,13 @@ export function MediaRenderStudio({
   draft,
   mediaState,
   onGenerateSceneAudio,
-  onGenerateAllSceneAudios,
   onRenderVideo,
   onRenderComicSheet,
   onOpenRawJsonFallback,
 }: MediaRenderStudioProps) {
+  const [speakingSceneNum, setSpeakingSceneNum] = useState<number | null>(null);
+  const webSpeechAvailable = isWebSpeechSupported();
+
   const allScenes = [...(draft.step2 || []), ...(draft.step3 || [])];
   const panels = draft.step4?.panels || [];
 
@@ -88,17 +112,29 @@ export function MediaRenderStudio({
     );
   }
 
-  const isAnyAudioRunning = Object.values(mediaState.sceneAudios).some(
-    (s) => s.status === 'generating' || s.status === 'queued'
-  );
   const isRenderingVideo = mediaState.renderedVideo.status === 'generating';
-  const generatedAudioCount = allScenes.filter(
+  const ttsOverrideCount = allScenes.filter(
     (s) => mediaState.sceneAudios[s.sceneNumber]?.status === 'done'
   ).length;
   const totalRuntimeSeconds = allScenes.reduce(
     (sum, s) => sum + (s.durationSeconds || 4),
     0
   );
+
+  function handleToggleLocalSpeak(scene: SceneBreakdown) {
+    if (speakingSceneNum === scene.sceneNumber) {
+      stopWebSpeech();
+      setSpeakingSceneNum(null);
+      return;
+    }
+
+    speakSceneWithWebSpeech({
+      text: scene.narration,
+      onStart: () => setSpeakingSceneNum(scene.sceneNumber),
+      onEnd: () => setSpeakingSceneNum(null),
+      onError: () => setSpeakingSceneNum(null),
+    });
+  }
 
   return (
     <section className="bg-[#111827] border border-slate-800 rounded-xl overflow-hidden">
@@ -108,8 +144,8 @@ export function MediaRenderStudio({
             Video Compilation Queue &amp; Render &middot; {profile.name}
           </h2>
           <p className="text-xs text-slate-400 tabular-nums">
-            2D Canvas {mediaRule.styleName} &middot; {mediaRule.videoAspectRatio} (720×1280)
-            &middot; Lower-third subtitles &middot; {Math.round(mediaRule.watermark.opacity * 100)}%{' '}
+            Zero-API local 2D Canvas + Web Audio track &middot; {mediaRule.videoAspectRatio}{' '}
+            (720×1280) &middot; {Math.round(mediaRule.watermark.opacity * 100)}%{' '}
             {mediaRule.watermark.text} watermark
           </p>
         </div>
@@ -117,19 +153,9 @@ export function MediaRenderStudio({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={allScenes.length === 0 || isAnyAudioRunning}
-            onClick={onGenerateAllSceneAudios}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Mic className="w-3.5 h-3.5 text-blue-400" />
-            <span>Generate All Voiceovers</span>
-          </button>
-
-          <button
-            type="button"
             disabled={allScenes.length === 0 || isRenderingVideo}
             onClick={onRenderVideo}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
           >
             {isRenderingVideo ? (
               <>
@@ -141,7 +167,7 @@ export function MediaRenderStudio({
             ) : (
               <>
                 <Film className="w-3.5 h-3.5" />
-                <span>Render Video</span>
+                <span>Render 9:16 Video</span>
               </>
             )}
           </button>
@@ -152,7 +178,7 @@ export function MediaRenderStudio({
               panels.length === 0 || mediaState.renderedComicSheet.status === 'generating'
             }
             onClick={onRenderComicSheet}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
           >
             <LayoutGrid className="w-3.5 h-3.5 text-blue-400" />
             <span>Render 4:5 Comic Sheet</span>
@@ -161,7 +187,7 @@ export function MediaRenderStudio({
           <button
             type="button"
             onClick={onOpenRawJsonFallback}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700 cursor-pointer whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700 cursor-pointer whitespace-nowrap shrink-0"
           >
             <Code2 className="w-3.5 h-3.5" />
             <span>Raw JSON</span>
@@ -193,8 +219,9 @@ export function MediaRenderStudio({
                     </h3>
                     <p className="text-xs text-slate-400 mt-1 leading-relaxed">
                       {allScenes.length} Flat-Style 2D Vector Cartoon scenes, synced lower-third
-                      subtitles, voiceover track, and {Math.round(mediaRule.watermark.opacity * 100)}
-                      % {mediaRule.watermark.text} looping watermark.
+                      subtitles, local/TTS audio timeline, and{' '}
+                      {Math.round(mediaRule.watermark.opacity * 100)}% {mediaRule.watermark.text}{' '}
+                      looping watermark.
                     </p>
                   </div>
                   <a
@@ -250,24 +277,28 @@ export function MediaRenderStudio({
               Scene Compilation Queue ({allScenes.length} scenes)
             </h3>
             <p className="text-xs text-slate-400 tabular-nums">
-              ~{totalRuntimeSeconds}s runtime &middot; {generatedAudioCount}/{allScenes.length}{' '}
-              TTS voice clips ready
+              ~{totalRuntimeSeconds}s timeline &middot; Local WAV duration fallback active &middot;{' '}
+              {ttsOverrideCount} optional Gemini TTS overrides
             </p>
           </div>
 
           {allScenes.length === 0 ? (
             <div className="p-6 rounded-lg bg-[#0B0F17] border border-slate-800 text-center text-xs text-slate-400">
-              Complete Step 2 (Scenes 1–8) or Step 3 (Scenes 9–16) to queue local 9:16 2D vector
-              scenes, generate TTS voiceovers, and render the final video.
+              Complete Step 2 (Scenes 1–8) or Step 3 (Scenes 9–16) to populate local 9:16 2D
+              vector frames and compile your video immediately with zero API calls.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[520px] overflow-y-auto pr-1">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[540px] overflow-y-auto pr-1">
               {allScenes.map((scene) => {
                 const frameUrl = mediaState.sceneVectorFrames[scene.sceneNumber] || null;
+                const localAudioUrl =
+                  mediaState.sceneLocalAudioFallbacks[scene.sceneNumber] || null;
                 const audioState = mediaState.sceneAudios[scene.sceneNumber] || {
                   status: 'idle',
                   objectUrl: null,
                 };
+                const activeClipUrl = audioState.objectUrl || localAudioUrl;
+                const isSpeaking = speakingSceneNum === scene.sceneNumber;
 
                 return (
                   <div
@@ -294,7 +325,10 @@ export function MediaRenderStudio({
                           <span className="text-xs font-mono font-semibold text-white tabular-nums">
                             Scene {scene.sceneNumber} &middot; {scene.durationSeconds}s
                           </span>
-                          <JobStatusLabel status={audioState.status} />
+                          <AudioSourceBadge
+                            ttsStatus={audioState.status}
+                            hasLocalTrack={Boolean(localAudioUrl)}
+                          />
                         </div>
 
                         <p className="text-[11px] text-slate-200 line-clamp-2 leading-snug">
@@ -306,37 +340,64 @@ export function MediaRenderStudio({
                         </p>
 
                         {audioState.error && (
-                          <div className="p-2 rounded bg-red-500/10 border border-red-500/30 text-[11px] font-mono text-red-200 break-words leading-snug">
-                            Voice: {audioState.error}
+                          <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-[11px] font-mono text-amber-200 break-words leading-snug">
+                            Optional TTS skipped: {audioState.error} (using local duration track)
                           </div>
                         )}
 
-                        {audioState.objectUrl && (
+                        {activeClipUrl && (
                           <audio
                             controls
-                            src={audioState.objectUrl}
+                            src={activeClipUrl}
                             className="w-full h-7"
                           />
                         )}
                       </div>
 
-                      <button
-                        type="button"
-                        disabled={
-                          audioState.status === 'generating' || audioState.status === 'queued'
-                        }
-                        onClick={() => onGenerateSceneAudio(scene)}
-                        className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40 cursor-pointer"
-                      >
-                        <Mic className="w-3 h-3" />
-                        <span>
-                          {audioState.status === 'generating'
-                            ? 'Voicing...'
-                            : audioState.status === 'done'
-                            ? 'Re-voice TTS'
-                            : 'Generate Voice (TTS)'}
-                        </span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {webSpeechAvailable && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleLocalSpeak(scene)}
+                            className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium rounded-md cursor-pointer whitespace-nowrap ${
+                              isSpeaking
+                                ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                                : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                            }`}
+                          >
+                            {isSpeaking ? (
+                              <>
+                                <Square className="w-3 h-3" />
+                                <span>Stop</span>
+                              </>
+                            ) : (
+                              <>
+                                <Volume2 className="w-3 h-3 text-emerald-400" />
+                                <span>Speak (Local)</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={
+                            audioState.status === 'generating' || audioState.status === 'queued'
+                          }
+                          onClick={() => onGenerateSceneAudio(scene)}
+                          title="Optional manual Gemini TTS override (not required for rendering)"
+                          className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium rounded-md bg-slate-800/70 hover:bg-slate-700 text-slate-300 border border-slate-700/70 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                        >
+                          <Mic className="w-3 h-3" />
+                          <span>
+                            {audioState.status === 'generating'
+                              ? 'Voicing...'
+                              : audioState.status === 'done'
+                              ? 'Re-voice TTS'
+                              : 'Gemini TTS'}
+                          </span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );

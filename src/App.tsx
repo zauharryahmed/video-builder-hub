@@ -33,6 +33,7 @@ import {
   runStep4ComicAndSocial,
 } from './services/geminiRunner';
 import { generateSceneTtsBlobUrl } from './services/mediaClient';
+import { buildLocalDurationWavBlobUrl, stopWebSpeech } from './services/localVoiceFallback';
 import {
   renderComicSheetBlobUrl,
   renderStoryVideoBlobUrl,
@@ -50,6 +51,7 @@ import type {
 function createInitialMediaState(): PresetMediaState {
   return {
     sceneVectorFrames: {},
+    sceneLocalAudioFallbacks: {},
     sceneAudios: {},
     renderedVideo: {
       status: 'idle',
@@ -67,6 +69,7 @@ function createInitialMediaState(): PresetMediaState {
 
 function revokeAllMediaUrls(state: PresetMediaState): void {
   Object.values(state.sceneVectorFrames).forEach((url) => URL.revokeObjectURL(url));
+  Object.values(state.sceneLocalAudioFallbacks).forEach((url) => URL.revokeObjectURL(url));
   Object.values(state.sceneAudios).forEach((a) => {
     if (a.objectUrl) URL.revokeObjectURL(a.objectUrl);
   });
@@ -131,7 +134,7 @@ export default function App() {
   const activeMediaRule = getPresetMediaRule(activeProfile);
   const allScenes = [...(draft.step2 || []), ...(draft.step3 || [])];
 
-  // Locally render Flat-Style 2D Vector Cartoon scene thumbnails into memory-only Blob URLs
+  // Locally render Flat-Style 2D Vector Cartoon scene frames + local no-quota WAV duration tracks
   useEffect(() => {
     if (!activeMediaRule.mediaPipelineEnabled || activeMediaRule.frameRenderMode !== 'canvas-vector-2d') {
       return;
@@ -140,10 +143,15 @@ export default function App() {
 
     let cancelled = false;
 
-    async function buildLocalVectorFrames() {
-      const generatedMap: Record<number, string> = {};
+    async function buildLocalSceneAssets() {
+      const generatedFrames: Record<number, string> = {};
+      const generatedAudioFallbacks: Record<number, string> = {};
+
       for (const scene of allScenes) {
         if (cancelled) break;
+        generatedAudioFallbacks[scene.sceneNumber] = buildLocalDurationWavBlobUrl(
+          scene.durationSeconds || 4
+        );
         try {
           const url = await renderVectorSceneFrameBlobUrl({
             scene,
@@ -152,25 +160,31 @@ export default function App() {
           });
           if (cancelled) {
             URL.revokeObjectURL(url);
+            Object.values(generatedAudioFallbacks).forEach((u) => URL.revokeObjectURL(u));
             return;
           }
-          generatedMap[scene.sceneNumber] = url;
+          generatedFrames[scene.sceneNumber] = url;
         } catch {
           // Ignore single thumbnail failure
         }
       }
+
       if (!cancelled) {
         setMediaState((prev) => {
           Object.values(prev.sceneVectorFrames).forEach((oldUrl) => URL.revokeObjectURL(oldUrl));
+          Object.values(prev.sceneLocalAudioFallbacks).forEach((oldUrl) =>
+            URL.revokeObjectURL(oldUrl)
+          );
           return {
             ...prev,
-            sceneVectorFrames: generatedMap,
+            sceneVectorFrames: generatedFrames,
+            sceneLocalAudioFallbacks: generatedAudioFallbacks,
           };
         });
       }
     }
 
-    buildLocalVectorFrames();
+    buildLocalSceneAssets();
     return () => {
       cancelled = true;
     };
@@ -198,6 +212,7 @@ export default function App() {
   }
 
   async function handleSwitchAccount() {
+    stopWebSpeech();
     await signOutAccount();
   }
 
@@ -220,6 +235,7 @@ export default function App() {
   }
 
   function handleResetDraft() {
+    stopWebSpeech();
     setDraft((prev) => ({
       ...createEmptyDraft(prev.selectedProfileId),
       selectedModel: prev.selectedModel,
@@ -231,12 +247,6 @@ export default function App() {
     setOutputTab(1);
     setRateLimitAlert(null);
     setErrorBanner(null);
-  }
-
-  const BATCH_THROTTLE_MS = 1200;
-
-  function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   function handleMediaError(
@@ -414,54 +424,6 @@ export default function App() {
     }
   }
 
-  async function handleGenerateAllSceneAudios() {
-    if (!apiKey.trim()) {
-      setShowApiKeyModal(true);
-      return;
-    }
-    const missing = allScenes.filter(
-      (s) => mediaState.sceneAudios[s.sceneNumber]?.status !== 'done'
-    );
-    if (missing.length === 0) return;
-
-    setMediaState((prev) => {
-      const next = { ...prev.sceneAudios };
-      for (const s of missing) {
-        next[s.sceneNumber] = {
-          status: 'queued',
-          objectUrl: next[s.sceneNumber]?.objectUrl || null,
-        };
-      }
-      return { ...prev, sceneAudios: next };
-    });
-
-    for (let i = 0; i < missing.length; i++) {
-      const scene = missing[i];
-      const result = await handleGenerateSceneAudio(scene);
-      if (result.fatalBatchError) {
-        const remaining = missing.slice(i + 1);
-        if (remaining.length > 0) {
-          setMediaState((prev) => {
-            const next = { ...prev.sceneAudios };
-            for (const rem of remaining) {
-              if (next[rem.sceneNumber]?.status === 'queued') {
-                next[rem.sceneNumber] = {
-                  status: 'idle',
-                  objectUrl: next[rem.sceneNumber]?.objectUrl || null,
-                };
-              }
-            }
-            return { ...prev, sceneAudios: next };
-          });
-        }
-        break;
-      }
-      if (i < missing.length - 1) {
-        await sleep(BATCH_THROTTLE_MS);
-      }
-    }
-  }
-
   async function handleRenderVideo() {
     setMediaState((prev) => ({
       ...prev,
@@ -477,6 +439,7 @@ export default function App() {
       const result = await renderStoryVideoBlobUrl({
         scenes: allScenes,
         sceneAudios: mediaState.sceneAudios,
+        sceneLocalAudioFallbacks: mediaState.sceneLocalAudioFallbacks,
         rule: activeMediaRule,
         storyTitle: draft.step1?.storyTitle,
         onProgress: (pct) => {
@@ -863,7 +826,6 @@ export default function App() {
               draft={draft}
               mediaState={mediaState}
               onGenerateSceneAudio={handleGenerateSceneAudio}
-              onGenerateAllSceneAudios={handleGenerateAllSceneAudios}
               onRenderVideo={handleRenderVideo}
               onRenderComicSheet={handleRenderComicSheet}
               onOpenRawJsonFallback={handleOpenRawJsonFallback}

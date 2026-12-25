@@ -434,6 +434,7 @@ function pickRecorderMimeType(): { mimeType: string; fileExtension: 'mp4' | 'web
 export async function renderStoryVideoBlobUrl(params: {
   scenes: SceneBreakdown[];
   sceneAudios: Record<number, MediaAssetState>;
+  sceneLocalAudioFallbacks?: Record<number, string>;
   rule: PresetMediaRule;
   storyTitle?: string;
   onProgress: (pct: number) => void;
@@ -442,7 +443,14 @@ export async function renderStoryVideoBlobUrl(params: {
   mimeType: string;
   fileExtension: 'mp4' | 'webm';
 }> {
-  const { scenes, sceneAudios, rule, storyTitle, onProgress } = params;
+  const {
+    scenes,
+    sceneAudios,
+    sceneLocalAudioFallbacks = {},
+    rule,
+    storyTitle,
+    onProgress,
+  } = params;
   if (scenes.length === 0) {
     throw new Error('Generate Scenes 1–8 or 9–16 before rendering the video.');
   }
@@ -475,15 +483,18 @@ export async function renderStoryVideoBlobUrl(params: {
 
   const decodedBuffers = new Map<number, AudioBuffer>();
   for (const scene of scenes) {
-    const audioAsset = sceneAudios[scene.sceneNumber];
-    if (audioAsset?.objectUrl) {
+    const audioUrl =
+      sceneAudios[scene.sceneNumber]?.objectUrl ||
+      sceneLocalAudioFallbacks[scene.sceneNumber] ||
+      null;
+    if (audioUrl) {
       try {
-        const resp = await fetch(audioAsset.objectUrl);
+        const resp = await fetch(audioUrl);
         const arrayBuf = await resp.arrayBuffer();
         const decoded = await audioCtx.decodeAudioData(arrayBuf);
         decodedBuffers.set(scene.sceneNumber, decoded);
       } catch {
-        // Continue cleanly if an individual audio clip cannot decode
+        // Continue cleanly using scene.durationSeconds if an audio clip cannot decode
       }
     }
   }

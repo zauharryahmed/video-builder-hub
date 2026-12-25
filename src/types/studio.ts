@@ -98,6 +98,7 @@ export interface MediaAssetState {
 
 export interface PresetMediaState {
   sceneVectorFrames: Record<number, string>;
+  sceneLocalAudioFallbacks: Record<number, string>;
   sceneAudios: Record<number, MediaAssetState>;
   renderedVideo: {
     status: MediaJobStatus;
