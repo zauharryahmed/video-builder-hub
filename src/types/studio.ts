@@ -96,7 +96,11 @@ export interface MediaAssetState {
   error?: string;
 }
 
-export type VoiceSourceKind = 'tts-override' | 'local-wav' | 'synth-proxy';
+export type VoiceSourceKind =
+  | 'tts-override'
+  | 'uploaded-batch'
+  | 'local-wav'
+  | 'synth-proxy';
 
 export interface VideoVoiceDiagnostics {
   voiceBuffersLoaded: number;
@@ -105,15 +109,34 @@ export interface VideoVoiceDiagnostics {
   voiceBusGainVerified: boolean;
   sourceCounts: {
     ttsOverride: number;
+    uploadedBatch: number;
     localWav: number;
     synthProxy: number;
   };
   sceneSources: Record<number, VoiceSourceKind>;
 }
 
+export interface UploadedSceneAudio {
+  objectUrl: string;
+  durationSec: number;
+  sourceLabel: string;
+  batchIndex: number;
+}
+
+export interface BatchAudioMeta {
+  batchIndex: number;
+  mode: 'combined-sliced' | 'multi-file';
+  sourceLabel: string;
+  mappedCount: number;
+  totalCount: number;
+  sceneNumbers: number[];
+}
+
 export interface PresetMediaState {
   sceneVectorFrames: Record<number, string>;
   sceneLocalAudioFallbacks: Record<number, string>;
+  sceneUploadedAudios: Record<number, UploadedSceneAudio>;
+  batchAudioMeta: Record<number, BatchAudioMeta>;
   sceneAudios: Record<number, MediaAssetState>;
   renderedVideo: {
     status: MediaJobStatus;

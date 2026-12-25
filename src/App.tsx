@@ -33,6 +33,7 @@ import {
   runStep4ComicAndSocial,
 } from './services/geminiRunner';
 import { generateSceneTtsBlobUrl } from './services/mediaClient';
+import { processBatchNarrationUpload } from './services/batchAudioSlicer';
 import {
   buildLocalDurationWavBlobUrl,
   ensureSharedAudioContext,
@@ -56,6 +57,8 @@ function createInitialMediaState(): PresetMediaState {
   return {
     sceneVectorFrames: {},
     sceneLocalAudioFallbacks: {},
+    sceneUploadedAudios: {},
+    batchAudioMeta: {},
     sceneAudios: {},
     renderedVideo: {
       status: 'idle',
@@ -74,6 +77,7 @@ function createInitialMediaState(): PresetMediaState {
 function revokeAllMediaUrls(state: PresetMediaState): void {
   Object.values(state.sceneVectorFrames).forEach((url) => URL.revokeObjectURL(url));
   Object.values(state.sceneLocalAudioFallbacks).forEach((url) => URL.revokeObjectURL(url));
+  Object.values(state.sceneUploadedAudios).forEach((u) => URL.revokeObjectURL(u.objectUrl));
   Object.values(state.sceneAudios).forEach((a) => {
     if (a.objectUrl) URL.revokeObjectURL(a.objectUrl);
   });
@@ -432,6 +436,78 @@ export default function App() {
     }
   }
 
+  async function handleUploadBatchAudio(
+    batchIndex: number,
+    batchScenes: SceneBreakdown[],
+    files: File[]
+  ): Promise<void> {
+    const result = await processBatchNarrationUpload({
+      batchIndex,
+      batchScenes,
+      files,
+    });
+
+    setMediaState((prev) => {
+      const nextUploaded = { ...prev.sceneUploadedAudios };
+      // Revoke any previous uploaded Blob URLs belonging to this batch
+      for (const [key, entry] of Object.entries(nextUploaded)) {
+        if (entry.batchIndex === batchIndex) {
+          URL.revokeObjectURL(entry.objectUrl);
+          delete nextUploaded[Number(key)];
+        }
+      }
+      Object.entries(result.sceneAudios).forEach(([sceneNum, entry]) => {
+        nextUploaded[Number(sceneNum)] = entry;
+      });
+      return {
+        ...prev,
+        sceneUploadedAudios: nextUploaded,
+        batchAudioMeta: {
+          ...prev.batchAudioMeta,
+          [batchIndex]: result.meta,
+        },
+      };
+    });
+
+    // Update mapped scene durations in the active draft so timeline/subtitles match real narration
+    setDraft((prev) => ({
+      ...prev,
+      step2: prev.step2
+        ? prev.step2.map((s) =>
+            result.sceneDurations[s.sceneNumber]
+              ? { ...s, durationSeconds: result.sceneDurations[s.sceneNumber] }
+              : s
+          )
+        : null,
+      step3: prev.step3
+        ? prev.step3.map((s) =>
+            result.sceneDurations[s.sceneNumber]
+              ? { ...s, durationSeconds: result.sceneDurations[s.sceneNumber] }
+              : s
+          )
+        : null,
+    }));
+  }
+
+  function handleClearBatchAudio(batchIndex: number) {
+    setMediaState((prev) => {
+      const nextUploaded = { ...prev.sceneUploadedAudios };
+      for (const [key, entry] of Object.entries(nextUploaded)) {
+        if (entry.batchIndex === batchIndex) {
+          URL.revokeObjectURL(entry.objectUrl);
+          delete nextUploaded[Number(key)];
+        }
+      }
+      const nextMeta = { ...prev.batchAudioMeta };
+      delete nextMeta[batchIndex];
+      return {
+        ...prev,
+        sceneUploadedAudios: nextUploaded,
+        batchAudioMeta: nextMeta,
+      };
+    });
+  }
+
   async function handleRenderVideo() {
     // Unlock shared AudioContext immediately within the user click gesture
     let sharedAudioCtx: AudioContext | undefined;
@@ -457,6 +533,7 @@ export default function App() {
       const result = await renderStoryVideoBlobUrl({
         scenes: allScenes,
         sceneAudios: mediaState.sceneAudios,
+        sceneUploadedAudios: mediaState.sceneUploadedAudios,
         sceneLocalAudioFallbacks: mediaState.sceneLocalAudioFallbacks,
         characterBible: draft.step1?.characterBible,
         rule: activeMediaRule,
@@ -859,6 +936,8 @@ export default function App() {
               draft={draft}
               mediaState={mediaState}
               onGenerateSceneAudio={handleGenerateSceneAudio}
+              onUploadBatchAudio={handleUploadBatchAudio}
+              onClearBatchAudio={handleClearBatchAudio}
               onRenderVideo={handleRenderVideo}
               onRenderComicSheet={handleRenderComicSheet}
               onOpenRawJsonFallback={handleOpenRawJsonFallback}

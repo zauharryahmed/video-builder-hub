@@ -4,6 +4,7 @@ import type {
   ComicPanel,
   MediaAssetState,
   SceneBreakdown,
+  UploadedSceneAudio,
   VideoVoiceDiagnostics,
   VoiceSourceKind,
 } from '../types/studio';
@@ -217,6 +218,7 @@ function pickRecorderMimeType(): { mimeType: string; fileExtension: 'mp4' | 'web
 export async function renderStoryVideoBlobUrl(params: {
   scenes: SceneBreakdown[];
   sceneAudios: Record<number, MediaAssetState>;
+  sceneUploadedAudios?: Record<number, UploadedSceneAudio>;
   sceneLocalAudioFallbacks?: Record<number, string>;
   characterBible?: CharacterProfile[];
   rule: PresetMediaRule;
@@ -235,6 +237,7 @@ export async function renderStoryVideoBlobUrl(params: {
   const {
     scenes,
     sceneAudios,
+    sceneUploadedAudios = {},
     sceneLocalAudioFallbacks = {},
     characterBible,
     rule,
@@ -289,6 +292,7 @@ export async function renderStoryVideoBlobUrl(params: {
   keepAliveOsc.start();
 
   const decodedVoiceBuffers = new Map<number, AudioBuffer>();
+  const decodedUploadedBuffers = new Map<number, AudioBuffer>();
   const decodedLocalBuffers = new Map<number, AudioBuffer>();
 
   for (const scene of scenes) {
@@ -300,12 +304,29 @@ export async function renderStoryVideoBlobUrl(params: {
         const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
         decodedVoiceBuffers.set(scene.sceneNumber, decoded);
       } catch {
+        // Fall through to uploaded batch audio
+      }
+    }
+
+    const uploadedUrl = sceneUploadedAudios[scene.sceneNumber]?.objectUrl || null;
+    if (uploadedUrl && !decodedVoiceBuffers.has(scene.sceneNumber)) {
+      try {
+        const resp = await fetch(uploadedUrl);
+        const arrayBuf = await resp.arrayBuffer();
+        const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
+        decodedUploadedBuffers.set(scene.sceneNumber, decoded);
+      } catch {
         // Fall through to local formant PCM WAV
       }
     }
 
+    // Skip decoding synthetic formant WAV when real TTS or uploaded narration is already present
     const localWavUrl = sceneLocalAudioFallbacks[scene.sceneNumber] || null;
-    if (localWavUrl) {
+    if (
+      localWavUrl &&
+      !decodedVoiceBuffers.has(scene.sceneNumber) &&
+      !decodedUploadedBuffers.has(scene.sceneNumber)
+    ) {
       try {
         const resp = await fetch(localWavUrl);
         const arrayBuf = await resp.arrayBuffer();
@@ -320,36 +341,44 @@ export async function renderStoryVideoBlobUrl(params: {
   onProgress(12);
 
   const sceneSources: Record<number, VoiceSourceKind> = {};
-  const sourceCounts = { ttsOverride: 0, localWav: 0, synthProxy: 0 };
+  const sourceCounts = { ttsOverride: 0, uploadedBatch: 0, localWav: 0, synthProxy: 0 };
 
   const segments = scenes.map((scene) => {
     const voiceBuf = decodedVoiceBuffers.get(scene.sceneNumber) || null;
+    const uploadedBuf = decodedUploadedBuffers.get(scene.sceneNumber) || null;
     const localBuf = decodedLocalBuffers.get(scene.sceneNumber) || null;
     const voiceSource: VoiceSourceKind = voiceBuf
       ? 'tts-override'
+      : uploadedBuf
+      ? 'uploaded-batch'
       : localBuf
       ? 'local-wav'
       : 'synth-proxy';
 
     sceneSources[scene.sceneNumber] = voiceSource;
     if (voiceSource === 'tts-override') sourceCounts.ttsOverride += 1;
+    else if (voiceSource === 'uploaded-batch') sourceCounts.uploadedBatch += 1;
     else if (voiceSource === 'local-wav') sourceCounts.localWav += 1;
     else sourceCounts.synthProxy += 1;
 
-    const dur = Math.max(
-      scene.durationSeconds || 4,
-      voiceBuf ? voiceBuf.duration + 0.35 : 0
-    );
+    const dur = voiceBuf
+      ? Math.max(scene.durationSeconds || 4, voiceBuf.duration + 0.35)
+      : uploadedBuf
+      ? Math.max(0.8, uploadedBuf.duration + 0.15)
+      : Math.max(1, scene.durationSeconds || 4);
+
     return {
       scene,
       durationSec: dur,
       voiceBuffer: voiceBuf,
+      uploadedBuffer: uploadedBuf,
       localBuffer: localBuf,
       voiceSource,
     };
   });
 
-  const voiceBuffersLoaded = sourceCounts.ttsOverride + sourceCounts.localWav;
+  const voiceBuffersLoaded =
+    sourceCounts.ttsOverride + sourceCounts.uploadedBatch + sourceCounts.localWav;
   // Explicitly verify voiceBus gain > 0 prior to starting MediaRecorder
   if (voiceBus.gain.value <= 0) {
     voiceBus.gain.setValueAtTime(1.0, audioCtx.currentTime);
@@ -428,8 +457,17 @@ export async function renderStoryVideoBlobUrl(params: {
         stoppableSources.push(voiceSrc);
         scheduledNodes.push(voiceSrc);
         voiceDurSec = seg.voiceBuffer.duration;
+      } else if (seg.voiceSource === 'uploaded-batch' && seg.uploadedBuffer) {
+        // (b) Uploaded batch narration slice routed to voiceBus (completely bypasses formant hum)
+        const uploadedSrc = audioCtx.createBufferSource();
+        uploadedSrc.buffer = seg.uploadedBuffer;
+        uploadedSrc.connect(voiceBus);
+        uploadedSrc.start(audioOffset);
+        stoppableSources.push(uploadedSrc);
+        scheduledNodes.push(uploadedSrc);
+        voiceDurSec = seg.uploadedBuffer.duration;
       } else if (seg.voiceSource === 'local-wav' && seg.localBuffer) {
-        // (b) Per-scene local formant/syllable-cadence PCM WAV routed to voiceBus
+        // (c) Per-scene local formant/syllable-cadence PCM WAV routed to voiceBus
         const localVoiceSrc = audioCtx.createBufferSource();
         localVoiceSrc.buffer = seg.localBuffer;
         localVoiceSrc.connect(voiceBus);
@@ -438,7 +476,7 @@ export async function renderStoryVideoBlobUrl(params: {
         scheduledNodes.push(localVoiceSrc);
         voiceDurSec = seg.localBuffer.duration;
       } else {
-        // (c) Browser-native Web Audio formant/syllable-cadence voice-proxy routed to voiceBus
+        // (d) Browser-native Web Audio formant/syllable-cadence voice-proxy routed to voiceBus
         const proxy = scheduleFormantNarrationProxy({
           audioCtx,
           targetBus: voiceBus,
@@ -557,6 +595,8 @@ export async function renderStoryVideoBlobUrl(params: {
       activeVoiceSource:
         sourceCounts.ttsOverride > 0
           ? 'tts-override'
+          : sourceCounts.uploadedBatch > 0
+          ? 'uploaded-batch'
           : sourceCounts.localWav > 0
           ? 'local-wav'
           : 'synth-proxy',

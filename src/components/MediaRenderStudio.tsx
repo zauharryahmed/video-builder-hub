@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
+  CheckCircle2,
   Code2,
   Download,
   Film,
@@ -7,6 +8,8 @@ import {
   Loader2,
   Mic,
   Square,
+  Trash2,
+  Upload,
   Volume2,
 } from 'lucide-react';
 import type { PresetMediaRule } from '../config/presetMediaRules';
@@ -29,6 +32,12 @@ interface MediaRenderStudioProps {
   draft: StoryDraft;
   mediaState: PresetMediaState;
   onGenerateSceneAudio: (scene: SceneBreakdown) => Promise<unknown>;
+  onUploadBatchAudio: (
+    batchIndex: number,
+    batchScenes: SceneBreakdown[],
+    files: File[]
+  ) => Promise<void>;
+  onClearBatchAudio: (batchIndex: number) => void;
   onRenderVideo: () => Promise<unknown>;
   onRenderComicSheet: () => Promise<unknown>;
   onOpenRawJsonFallback: () => void;
@@ -36,9 +45,11 @@ interface MediaRenderStudioProps {
 
 function AudioSourceBadge({
   ttsStatus,
+  hasUploadedAudio,
   hasLocalTrack,
 }: {
   ttsStatus: MediaJobStatus;
+  hasUploadedAudio: boolean;
   hasLocalTrack: boolean;
 }) {
   if (ttsStatus === 'generating') {
@@ -51,6 +62,9 @@ function AudioSourceBadge({
   }
   if (ttsStatus === 'done') {
     return <span className="text-[11px] font-mono text-emerald-300">Gemini TTS Active</span>;
+  }
+  if (hasUploadedAudio) {
+    return <span className="text-[11px] font-mono text-emerald-300">Uploaded Audio</span>;
   }
   if (ttsStatus === 'error') {
     return (
@@ -66,21 +80,65 @@ function AudioSourceBadge({
   );
 }
 
+const BATCH_SIZE = 8;
+
 export function MediaRenderStudio({
   profile,
   mediaRule,
   draft,
   mediaState,
   onGenerateSceneAudio,
+  onUploadBatchAudio,
+  onClearBatchAudio,
   onRenderVideo,
   onRenderComicSheet,
   onOpenRawJsonFallback,
 }: MediaRenderStudioProps) {
   const [speakingSceneNum, setSpeakingSceneNum] = useState<number | null>(null);
+  const [uploadingBatchIdx, setUploadingBatchIdx] = useState<number | null>(null);
+  const [batchErrors, setBatchErrors] = useState<Record<number, string>>({});
+  const batchInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
   const webSpeechAvailable = isWebSpeechSupported();
 
   const allScenes = [...(draft.step2 || []), ...(draft.step3 || [])];
   const panels = draft.step4?.panels || [];
+
+  const sceneBatches: Array<{ batchIndex: number; scenes: SceneBreakdown[] }> = [];
+  for (let i = 0; i < allScenes.length; i += BATCH_SIZE) {
+    sceneBatches.push({
+      batchIndex: Math.floor(i / BATCH_SIZE),
+      scenes: allScenes.slice(i, i + BATCH_SIZE),
+    });
+  }
+
+  async function handleBatchFileSelect(
+    batchIndex: number,
+    batchScenes: SceneBreakdown[],
+    fileList: FileList | null
+  ) {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    setUploadingBatchIdx(batchIndex);
+    setBatchErrors((prev) => {
+      const next = { ...prev };
+      delete next[batchIndex];
+      return next;
+    });
+
+    try {
+      await onUploadBatchAudio(batchIndex, batchScenes, files);
+    } catch (error) {
+      setBatchErrors((prev) => ({
+        ...prev,
+        [batchIndex]:
+          error instanceof Error ? error.message : 'Failed to decode uploaded audio file(s).',
+      }));
+    } finally {
+      setUploadingBatchIdx(null);
+      const inputEl = batchInputRefs.current[batchIndex];
+      if (inputEl) inputEl.value = '';
+    }
+  }
 
   if (!mediaRule.mediaPipelineEnabled) {
     return (
@@ -239,7 +297,8 @@ export function MediaRenderStudio({
               </strong>
             </span>
             <span className="text-slate-400">
-              override:{mediaState.renderedVideo.voiceDiagnostics.sourceCounts.ttsOverride} · wav:
+              override:{mediaState.renderedVideo.voiceDiagnostics.sourceCounts.ttsOverride} ·
+              uploaded:{mediaState.renderedVideo.voiceDiagnostics.sourceCounts.uploadedBatch} · wav:
               {mediaState.renderedVideo.voiceDiagnostics.sourceCounts.localWav} · proxy:
               {mediaState.renderedVideo.voiceDiagnostics.sourceCounts.synthProxy}
             </span>
@@ -316,15 +375,16 @@ export function MediaRenderStudio({
           </div>
         )}
 
-        {/* Scene Compilation Queue */}
-        <div className="space-y-3">
+        {/* Scene Compilation Queue (Grouped in 8-Scene Narration Batches) */}
+        <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-white">
               Scene Compilation Queue ({allScenes.length} scenes)
             </h3>
             <p className="text-xs text-slate-400 tabular-nums">
-              ~{totalRuntimeSeconds}s timeline &middot; Local formant voice WAV ready &middot;{' '}
-              {ttsOverrideCount} optional Gemini TTS overrides
+              ~{totalRuntimeSeconds.toFixed(1).replace(/\.0$/, '')}s timeline &middot;{' '}
+              {Object.keys(mediaState.sceneUploadedAudios).length} uploaded narration clips &middot;{' '}
+              {ttsOverrideCount} TTS overrides
             </p>
           </div>
 
@@ -334,131 +394,247 @@ export function MediaRenderStudio({
               vector frames and compile your video immediately with zero API calls.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[540px] overflow-y-auto pr-1">
-              {allScenes.map((scene) => {
-                const frameUrl = mediaState.sceneVectorFrames[scene.sceneNumber] || null;
-                const localAudioUrl =
-                  mediaState.sceneLocalAudioFallbacks[scene.sceneNumber] || null;
-                const audioState = mediaState.sceneAudios[scene.sceneNumber] || {
-                  status: 'idle',
-                  objectUrl: null,
-                };
-                const activeClipUrl = audioState.objectUrl || localAudioUrl;
-                const isSpeaking = speakingSceneNum === scene.sceneNumber;
+            <div className="space-y-5 max-h-[680px] overflow-y-auto pr-1">
+              {sceneBatches.map(({ batchIndex, scenes: batchScenes }) => {
+                const firstNum = batchScenes[0]?.sceneNumber ?? batchIndex * BATCH_SIZE + 1;
+                const lastNum =
+                  batchScenes[batchScenes.length - 1]?.sceneNumber ?? firstNum + batchScenes.length - 1;
+                const batchMeta = mediaState.batchAudioMeta[batchIndex];
+                const isUploading = uploadingBatchIdx === batchIndex;
+                const batchErr = batchErrors[batchIndex];
 
                 return (
                   <div
-                    key={scene.sceneNumber}
-                    className="p-3 rounded-lg bg-[#0B0F17] border border-slate-800 flex gap-3"
+                    key={batchIndex}
+                    className="rounded-xl bg-[#0B0F17]/60 border border-slate-800 p-3.5 space-y-3"
                   >
-                    <div className="w-16 aspect-[9/16] rounded-md overflow-hidden border border-slate-700/80 bg-slate-900 shrink-0 flex items-center justify-center">
-                      {frameUrl ? (
-                        <img
-                          src={frameUrl}
-                          alt={`Scene ${scene.sceneNumber} vector frame`}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <span className="text-[10px] font-mono text-slate-500 tabular-nums">
-                          S{scene.sceneNumber}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex-1 min-w-0 space-y-2 flex flex-col justify-between">
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-mono font-semibold text-white tabular-nums">
-                            Scene {scene.sceneNumber} &middot; {scene.durationSeconds}s
+                    <div className="flex flex-wrap items-center justify-between gap-3 pb-2.5 border-b border-slate-800/80">
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold text-white tabular-nums">
+                            Batch {batchIndex + 1} &middot; Scenes {firstNum}&ndash;{lastNum}
                           </span>
-                          <AudioSourceBadge
-                            ttsStatus={audioState.status}
-                            hasLocalTrack={Boolean(localAudioUrl)}
-                          />
-                        </div>
-
-                        {mediaState.renderedVideo.voiceDiagnostics?.sceneSources[
-                          scene.sceneNumber
-                        ] && (
-                          <p className="text-[10px] font-mono text-slate-400">
-                            export voice:{' '}
-                            <span className="text-blue-300">
-                              {
-                                mediaState.renderedVideo.voiceDiagnostics.sceneSources[
-                                  scene.sceneNumber
-                                ]
-                              }
+                          {batchMeta ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-300">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                Batch {batchIndex + 1} Audio Ready &middot; {batchMeta.mappedCount}/
+                                {batchMeta.totalCount} scenes mapped
+                              </span>
                             </span>
+                          ) : (
+                            <span className="text-[11px] font-mono text-slate-400">
+                              Using local voice fallback (upload MP3/WAV to replace formant hum)
+                            </span>
+                          )}
+                        </div>
+                        {batchMeta && (
+                          <p className="text-[11px] text-slate-400 truncate">
+                            Source: {batchMeta.sourceLabel} (
+                            {batchMeta.mode === 'combined-sliced'
+                              ? 'auto-sliced by word count'
+                              : 'sequential multi-file'}
+                            )
                           </p>
                         )}
-
-                        <p className="text-[11px] text-slate-200 line-clamp-2 leading-snug">
-                          {scene.narration}
-                        </p>
-
-                        <p className="text-[11px] text-amber-300/90 line-clamp-1">
-                          Sub: {scene.subtitles}
-                        </p>
-
-                        {audioState.error && (
-                          <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-[11px] font-mono text-amber-200 break-words leading-snug">
-                            Optional TTS skipped: {audioState.error} (using local duration track)
-                          </div>
-                        )}
-
-                        {activeClipUrl && (
-                          <audio
-                            controls
-                            src={activeClipUrl}
-                            className="w-full h-7"
-                          />
-                        )}
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {webSpeechAvailable && (
-                          <button
-                            type="button"
-                            onClick={() => handleToggleLocalSpeak(scene)}
-                            className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium rounded-md cursor-pointer whitespace-nowrap ${
-                              isSpeaking
-                                ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
-                                : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
-                            }`}
-                          >
-                            {isSpeaking ? (
-                              <>
-                                <Square className="w-3 h-3" />
-                                <span>Stop</span>
-                              </>
-                            ) : (
-                              <>
-                                <Volume2 className="w-3 h-3 text-emerald-400" />
-                                <span>Speak (Local)</span>
-                              </>
-                            )}
-                          </button>
-                        )}
-
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <input
+                          ref={(el) => {
+                            batchInputRefs.current[batchIndex] = el;
+                          }}
+                          type="file"
+                          accept="audio/mpeg,audio/wav,audio/mp3,audio/x-wav,audio/mp4,audio/ogg,audio/*"
+                          multiple
+                          className="hidden"
+                          onChange={(e) =>
+                            handleBatchFileSelect(batchIndex, batchScenes, e.target.files)
+                          }
+                        />
                         <button
                           type="button"
-                          disabled={
-                            audioState.status === 'generating' || audioState.status === 'queued'
-                          }
-                          onClick={() => onGenerateSceneAudio(scene)}
-                          title="Optional manual Gemini TTS override (not required for rendering)"
-                          className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium rounded-md bg-slate-800/70 hover:bg-slate-700 text-slate-300 border border-slate-700/70 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                          disabled={isUploading}
+                          onClick={() => batchInputRefs.current[batchIndex]?.click()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 cursor-pointer disabled:opacity-40 whitespace-nowrap"
                         >
-                          <Mic className="w-3 h-3" />
-                          <span>
-                            {audioState.status === 'generating'
-                              ? 'Voicing...'
-                              : audioState.status === 'done'
-                              ? 'Re-voice TTS'
-                              : 'Gemini TTS'}
-                          </span>
+                          {isUploading ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>Processing...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Upload className="w-3.5 h-3.5 text-blue-400" />
+                              <span>
+                                {batchMeta
+                                  ? 'Replace Batch Audio'
+                                  : 'Upload Narration (MP3/WAV)'}
+                              </span>
+                            </>
+                          )}
                         </button>
+
+                        {batchMeta && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBatchErrors((prev) => {
+                                const next = { ...prev };
+                                delete next[batchIndex];
+                                return next;
+                              });
+                              onClearBatchAudio(batchIndex);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-200 border border-red-500/30 cursor-pointer whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Clear Batch Audio</span>
+                          </button>
+                        )}
                       </div>
+                    </div>
+
+                    {batchErr && (
+                      <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-200">
+                        {batchErr}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                      {batchScenes.map((scene) => {
+                        const frameUrl = mediaState.sceneVectorFrames[scene.sceneNumber] || null;
+                        const uploadedAudio =
+                          mediaState.sceneUploadedAudios[scene.sceneNumber] || null;
+                        const localAudioUrl =
+                          mediaState.sceneLocalAudioFallbacks[scene.sceneNumber] || null;
+                        const audioState = mediaState.sceneAudios[scene.sceneNumber] || {
+                          status: 'idle',
+                          objectUrl: null,
+                        };
+                        const activeClipUrl =
+                          audioState.objectUrl || uploadedAudio?.objectUrl || localAudioUrl;
+                        const isSpeaking = speakingSceneNum === scene.sceneNumber;
+
+                        return (
+                          <div
+                            key={scene.sceneNumber}
+                            className="p-3 rounded-lg bg-[#0B0F17] border border-slate-800 flex gap-3"
+                          >
+                            <div className="w-16 aspect-[9/16] rounded-md overflow-hidden border border-slate-700/80 bg-slate-900 shrink-0 flex items-center justify-center">
+                              {frameUrl ? (
+                                <img
+                                  src={frameUrl}
+                                  alt={`Scene ${scene.sceneNumber} vector frame`}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <span className="text-[10px] font-mono text-slate-500 tabular-nums">
+                                  S{scene.sceneNumber}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex-1 min-w-0 space-y-2 flex flex-col justify-between">
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-mono font-semibold text-white tabular-nums">
+                                    Scene {scene.sceneNumber} &middot; {scene.durationSeconds}s
+                                  </span>
+                                  <AudioSourceBadge
+                                    ttsStatus={audioState.status}
+                                    hasUploadedAudio={Boolean(uploadedAudio)}
+                                    hasLocalTrack={Boolean(localAudioUrl)}
+                                  />
+                                </div>
+
+                                {mediaState.renderedVideo.voiceDiagnostics?.sceneSources[
+                                  scene.sceneNumber
+                                ] && (
+                                  <p className="text-[10px] font-mono text-slate-400">
+                                    export voice:{' '}
+                                    <span className="text-blue-300">
+                                      {
+                                        mediaState.renderedVideo.voiceDiagnostics.sceneSources[
+                                          scene.sceneNumber
+                                        ]
+                                      }
+                                    </span>
+                                  </p>
+                                )}
+
+                                <p className="text-[11px] text-slate-200 line-clamp-2 leading-snug">
+                                  {scene.narration}
+                                </p>
+
+                                <p className="text-[11px] text-amber-300/90 line-clamp-1">
+                                  Sub: {scene.subtitles}
+                                </p>
+
+                                {audioState.error && (
+                                  <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-[11px] font-mono text-amber-200 break-words leading-snug">
+                                    Optional TTS skipped: {audioState.error}
+                                  </div>
+                                )}
+
+                                {activeClipUrl && (
+                                  <audio
+                                    controls
+                                    src={activeClipUrl}
+                                    className="w-full h-7"
+                                  />
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {webSpeechAvailable && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleLocalSpeak(scene)}
+                                    className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium rounded-md cursor-pointer whitespace-nowrap ${
+                                      isSpeaking
+                                        ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                                    }`}
+                                  >
+                                    {isSpeaking ? (
+                                      <>
+                                        <Square className="w-3 h-3" />
+                                        <span>Stop</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Volume2 className="w-3 h-3 text-emerald-400" />
+                                        <span>Speak (Local)</span>
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  disabled={
+                                    audioState.status === 'generating' ||
+                                    audioState.status === 'queued'
+                                  }
+                                  onClick={() => onGenerateSceneAudio(scene)}
+                                  title="Optional manual Gemini TTS override (takes precedence over batch upload)"
+                                  className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium rounded-md bg-slate-800/70 hover:bg-slate-700 text-slate-300 border border-slate-700/70 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                                >
+                                  <Mic className="w-3 h-3" />
+                                  <span>
+                                    {audioState.status === 'generating'
+                                      ? 'Voicing...'
+                                      : audioState.status === 'done'
+                                      ? 'Re-voice TTS'
+                                      : 'Gemini TTS'}
+                                  </span>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 );
