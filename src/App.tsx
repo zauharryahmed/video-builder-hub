@@ -156,7 +156,8 @@ export default function App() {
         generatedAudioFallbacks[scene.sceneNumber] = buildLocalDurationWavBlobUrl(
           scene.durationSeconds || 4,
           scene.sceneNumber,
-          `${scene.bgmCue} ${scene.sfxCue} ${scene.visualAction}`
+          `${scene.bgmCue} ${scene.sfxCue} ${scene.visualAction}`,
+          scene.narration || scene.subtitles || scene.visualAction
         );
         try {
           const url = await renderVectorSceneFrameBlobUrl({
@@ -447,6 +448,7 @@ export default function App() {
         status: 'generating',
         progressPct: 1,
         audioWarning: undefined,
+        voiceDiagnostics: undefined,
         error: undefined,
       },
     }));
@@ -460,6 +462,15 @@ export default function App() {
         rule: activeMediaRule,
         storyTitle: draft.step1?.storyTitle,
         audioCtx: sharedAudioCtx,
+        onDiagnostic: (diag) => {
+          setMediaState((prev) => ({
+            ...prev,
+            renderedVideo: {
+              ...prev.renderedVideo,
+              voiceDiagnostics: diag,
+            },
+          }));
+        },
         onProgress: (pct) => {
           setMediaState((prev) => ({
             ...prev,
@@ -484,6 +495,7 @@ export default function App() {
             fileExtension: result.fileExtension,
             hasAudioTrack: result.hasAudioTrack,
             audioWarning: result.audioWarning,
+            voiceDiagnostics: result.voiceDiagnostics,
             progressPct: 100,
           },
         };

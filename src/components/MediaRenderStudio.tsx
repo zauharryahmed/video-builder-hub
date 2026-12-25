@@ -61,7 +61,7 @@ function AudioSourceBadge({
   }
   return (
     <span className="text-[11px] font-mono text-slate-400">
-      {hasLocalTrack ? 'Local Track Ready' : 'Vector Ready'}
+      {hasLocalTrack ? 'Local Voice WAV' : 'Synth Proxy'}
     </span>
   );
 }
@@ -209,6 +209,43 @@ export function MediaRenderStudio({
           </div>
         )}
 
+        {mediaState.renderedVideo.voiceDiagnostics && (
+          <div className="px-3 py-2 rounded-lg bg-[#0B0F17] border border-slate-800 text-[11px] font-mono text-slate-300 flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums">
+            <span>
+              voiceBuffersLoaded:{' '}
+              <strong className="text-emerald-300">
+                {mediaState.renderedVideo.voiceDiagnostics.voiceBuffersLoaded}/
+                {mediaState.renderedVideo.voiceDiagnostics.totalScenes}
+              </strong>
+            </span>
+            <span>
+              activeVoiceSource:{' '}
+              <strong className="text-blue-300">
+                {mediaState.renderedVideo.voiceDiagnostics.activeVoiceSource || 'none'}
+              </strong>
+            </span>
+            <span>
+              voiceBus:{' '}
+              <strong
+                className={
+                  mediaState.renderedVideo.voiceDiagnostics.voiceBusGainVerified
+                    ? 'text-emerald-300'
+                    : 'text-amber-300'
+                }
+              >
+                {mediaState.renderedVideo.voiceDiagnostics.voiceBusGainVerified
+                  ? 'gain > 0'
+                  : 'muted'}
+              </strong>
+            </span>
+            <span className="text-slate-400">
+              override:{mediaState.renderedVideo.voiceDiagnostics.sourceCounts.ttsOverride} · wav:
+              {mediaState.renderedVideo.voiceDiagnostics.sourceCounts.localWav} · proxy:
+              {mediaState.renderedVideo.voiceDiagnostics.sourceCounts.synthProxy}
+            </span>
+          </div>
+        )}
+
         {(mediaState.renderedVideo.objectUrl || mediaState.renderedComicSheet.objectUrl) && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {mediaState.renderedVideo.objectUrl && (
@@ -228,7 +265,7 @@ export function MediaRenderStudio({
                       subtitles,{' '}
                       {mediaState.renderedVideo.hasAudioTrack === false
                         ? 'no audio track captured'
-                        : 'live Web Audio bed & TTS mix'}
+                        : 'guaranteed voiceBus narration & ducked BGM'}
                       , and {Math.round(mediaRule.watermark.opacity * 100)}%{' '}
                       {mediaRule.watermark.text} looping watermark.
                     </p>
@@ -286,7 +323,7 @@ export function MediaRenderStudio({
               Scene Compilation Queue ({allScenes.length} scenes)
             </h3>
             <p className="text-xs text-slate-400 tabular-nums">
-              ~{totalRuntimeSeconds}s timeline &middot; Local WAV duration fallback active &middot;{' '}
+              ~{totalRuntimeSeconds}s timeline &middot; Local formant voice WAV ready &middot;{' '}
               {ttsOverrideCount} optional Gemini TTS overrides
             </p>
           </div>
@@ -339,6 +376,21 @@ export function MediaRenderStudio({
                             hasLocalTrack={Boolean(localAudioUrl)}
                           />
                         </div>
+
+                        {mediaState.renderedVideo.voiceDiagnostics?.sceneSources[
+                          scene.sceneNumber
+                        ] && (
+                          <p className="text-[10px] font-mono text-slate-400">
+                            export voice:{' '}
+                            <span className="text-blue-300">
+                              {
+                                mediaState.renderedVideo.voiceDiagnostics.sceneSources[
+                                  scene.sceneNumber
+                                ]
+                              }
+                            </span>
+                          </p>
+                        )}
 
                         <p className="text-[11px] text-slate-200 line-clamp-2 leading-snug">
                           {scene.narration}

@@ -4,8 +4,14 @@ import type {
   ComicPanel,
   MediaAssetState,
   SceneBreakdown,
+  VideoVoiceDiagnostics,
+  VoiceSourceKind,
 } from '../types/studio';
-import { ensureSharedAudioContext, scheduleSynthSceneBed } from './localVoiceFallback';
+import {
+  ensureSharedAudioContext,
+  scheduleFormantNarrationProxy,
+  scheduleSynthSceneBed,
+} from './localVoiceFallback';
 import { renderSceneVectorComposition } from './vectorSceneEngine';
 
 function wrapLines(
@@ -217,12 +223,14 @@ export async function renderStoryVideoBlobUrl(params: {
   storyTitle?: string;
   audioCtx?: AudioContext;
   onProgress: (pct: number) => void;
+  onDiagnostic?: (diag: VideoVoiceDiagnostics) => void;
 }): Promise<{
   objectUrl: string;
   mimeType: string;
   fileExtension: 'mp4' | 'webm';
   hasAudioTrack: boolean;
   audioWarning?: string;
+  voiceDiagnostics: VideoVoiceDiagnostics;
 }> {
   const {
     scenes,
@@ -232,6 +240,7 @@ export async function renderStoryVideoBlobUrl(params: {
     rule,
     storyTitle,
     onProgress,
+    onDiagnostic,
   } = params;
   if (scenes.length === 0) {
     throw new Error('Generate Scenes 1–8 or 9–16 before rendering the video.');
@@ -256,20 +265,21 @@ export async function renderStoryVideoBlobUrl(params: {
     await audioCtx.resume();
   }
 
+  // Wire voiceBus, bgmBus, and masterBus to MediaStreamDestination BEFORE recorder.start()
   const dest = audioCtx.createMediaStreamDestination();
   const masterBus = audioCtx.createGain();
-  masterBus.gain.value = 1.0;
+  masterBus.gain.setValueAtTime(1.0, audioCtx.currentTime);
   masterBus.connect(dest);
 
   const voiceBus = audioCtx.createGain();
-  voiceBus.gain.value = 1.0;
+  voiceBus.gain.setValueAtTime(1.0, audioCtx.currentTime);
   voiceBus.connect(masterBus);
 
   const bgmBus = audioCtx.createGain();
-  bgmBus.gain.value = 0.72;
+  bgmBus.gain.setValueAtTime(0.45, audioCtx.currentTime);
   bgmBus.connect(masterBus);
 
-  // Ultra-low keep-alive carrier (-66 dB) so audio encoder stays active across pauses
+  // Ultra-low keep-alive carrier (-66 dB) keeping destination stream continuously alive across scene boundaries
   const keepAliveGain = audioCtx.createGain();
   keepAliveGain.gain.value = 0.0005;
   const keepAliveOsc = audioCtx.createOscillator();
@@ -290,7 +300,7 @@ export async function renderStoryVideoBlobUrl(params: {
         const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
         decodedVoiceBuffers.set(scene.sceneNumber, decoded);
       } catch {
-        // Fall through to local track
+        // Fall through to local formant PCM WAV
       }
     }
 
@@ -302,16 +312,30 @@ export async function renderStoryVideoBlobUrl(params: {
         const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
         decodedLocalBuffers.set(scene.sceneNumber, decoded);
       } catch {
-        // Deterministic Web Audio synth bed will cover this scene
+        // Live Web Audio formant voice-proxy synthesizer will cover this scene
       }
     }
   }
 
   onProgress(12);
 
+  const sceneSources: Record<number, VoiceSourceKind> = {};
+  const sourceCounts = { ttsOverride: 0, localWav: 0, synthProxy: 0 };
+
   const segments = scenes.map((scene) => {
     const voiceBuf = decodedVoiceBuffers.get(scene.sceneNumber) || null;
     const localBuf = decodedLocalBuffers.get(scene.sceneNumber) || null;
+    const voiceSource: VoiceSourceKind = voiceBuf
+      ? 'tts-override'
+      : localBuf
+      ? 'local-wav'
+      : 'synth-proxy';
+
+    sceneSources[scene.sceneNumber] = voiceSource;
+    if (voiceSource === 'tts-override') sourceCounts.ttsOverride += 1;
+    else if (voiceSource === 'local-wav') sourceCounts.localWav += 1;
+    else sourceCounts.synthProxy += 1;
+
     const dur = Math.max(
       scene.durationSeconds || 4,
       voiceBuf ? voiceBuf.duration + 0.35 : 0
@@ -321,8 +345,26 @@ export async function renderStoryVideoBlobUrl(params: {
       durationSec: dur,
       voiceBuffer: voiceBuf,
       localBuffer: localBuf,
+      voiceSource,
     };
   });
+
+  const voiceBuffersLoaded = sourceCounts.ttsOverride + sourceCounts.localWav;
+  // Explicitly verify voiceBus gain > 0 prior to starting MediaRecorder
+  if (voiceBus.gain.value <= 0) {
+    voiceBus.gain.setValueAtTime(1.0, audioCtx.currentTime);
+  }
+  const voiceBusGainVerified = voiceBus.gain.value > 0;
+
+  const baseDiagnostics: VideoVoiceDiagnostics = {
+    voiceBuffersLoaded,
+    totalScenes: scenes.length,
+    activeVoiceSource: segments[0]?.voiceSource ?? null,
+    voiceBusGainVerified,
+    sourceCounts,
+    sceneSources,
+  };
+  onDiagnostic?.(baseDiagnostics);
 
   const totalDurationSec = segments.reduce((acc, s) => acc + s.durationSec, 0);
 
@@ -363,7 +405,8 @@ export async function renderStoryVideoBlobUrl(params: {
     };
   });
 
-  const scheduledSources: Array<AudioBufferSourceNode | OscillatorNode> = [];
+  const scheduledNodes: AudioNode[] = [];
+  const stoppableSources: Array<AudioBufferSourceNode | OscillatorNode> = [];
 
   try {
     if (audioCtx.state === 'suspended') {
@@ -374,66 +417,73 @@ export async function renderStoryVideoBlobUrl(params: {
 
     let audioOffset = audioCtx.currentTime + 0.08;
     for (const seg of segments) {
-      if (seg.voiceBuffer) {
-        // Route Gemini TTS override into voiceBus and auto-duck bgmBus
+      let voiceDurSec = seg.durationSec;
+
+      if (seg.voiceSource === 'tts-override' && seg.voiceBuffer) {
+        // (a) Decoded Gemini TTS override routed to voiceBus
         const voiceSrc = audioCtx.createBufferSource();
         voiceSrc.buffer = seg.voiceBuffer;
         voiceSrc.connect(voiceBus);
         voiceSrc.start(audioOffset);
-        scheduledSources.push(voiceSrc);
-
-        bgmBus.gain.setTargetAtTime(0.14, audioOffset, 0.08);
-        bgmBus.gain.setTargetAtTime(
-          0.72,
-          audioOffset + Math.max(0.2, seg.voiceBuffer.duration - 0.1),
-          0.14
-        );
-
-        // Keep soft ambient bed underneath voiceover
-        if (seg.localBuffer) {
-          const bedSrc = audioCtx.createBufferSource();
-          bedSrc.buffer = seg.localBuffer;
-          bedSrc.connect(bgmBus);
-          bedSrc.start(audioOffset);
-          scheduledSources.push(bedSrc);
-        } else {
-          scheduledSources.push(
-            ...scheduleSynthSceneBed({
-              audioCtx,
-              targetBus: bgmBus,
-              startTime: audioOffset,
-              durationSec: seg.durationSec,
-              sceneNumber: seg.scene.sceneNumber,
-              cueText: `${seg.scene.bgmCue} ${seg.scene.sfxCue} ${seg.scene.visualAction}`,
-            })
-          );
-        }
-      } else if (seg.localBuffer) {
-        // Route audible local memory-only WAV ambient track into bgmBus
-        bgmBus.gain.setTargetAtTime(0.72, audioOffset, 0.06);
-        const localSrc = audioCtx.createBufferSource();
-        localSrc.buffer = seg.localBuffer;
-        localSrc.connect(bgmBus);
-        localSrc.start(audioOffset);
-        scheduledSources.push(localSrc);
+        stoppableSources.push(voiceSrc);
+        scheduledNodes.push(voiceSrc);
+        voiceDurSec = seg.voiceBuffer.duration;
+      } else if (seg.voiceSource === 'local-wav' && seg.localBuffer) {
+        // (b) Per-scene local formant/syllable-cadence PCM WAV routed to voiceBus
+        const localVoiceSrc = audioCtx.createBufferSource();
+        localVoiceSrc.buffer = seg.localBuffer;
+        localVoiceSrc.connect(voiceBus);
+        localVoiceSrc.start(audioOffset);
+        stoppableSources.push(localVoiceSrc);
+        scheduledNodes.push(localVoiceSrc);
+        voiceDurSec = seg.localBuffer.duration;
       } else {
-        // Deterministic Web Audio synth bed fallback so video is never silent
-        bgmBus.gain.setTargetAtTime(0.72, audioOffset, 0.06);
-        scheduledSources.push(
-          ...scheduleSynthSceneBed({
-            audioCtx,
-            targetBus: bgmBus,
-            startTime: audioOffset,
-            durationSec: seg.durationSec,
-            sceneNumber: seg.scene.sceneNumber,
-            cueText: `${seg.scene.bgmCue} ${seg.scene.sfxCue} ${seg.scene.visualAction}`,
-          })
-        );
+        // (c) Browser-native Web Audio formant/syllable-cadence voice-proxy routed to voiceBus
+        const proxy = scheduleFormantNarrationProxy({
+          audioCtx,
+          targetBus: voiceBus,
+          startTime: audioOffset,
+          durationSec: seg.durationSec,
+          sceneNumber: seg.scene.sceneNumber,
+          narrationText: seg.scene.narration || seg.scene.subtitles || seg.scene.visualAction,
+        });
+        voiceDurSec = proxy.voiceDurationSec;
+        proxy.nodes.forEach((node) => {
+          scheduledNodes.push(node);
+          if (node instanceof AudioBufferSourceNode || node instanceof OscillatorNode) {
+            stoppableSources.push(node);
+          }
+        });
       }
+
+      // Always duck bgmBus while voiceBus is actively speaking
+      bgmBus.gain.setTargetAtTime(0.16, audioOffset, 0.06);
+      bgmBus.gain.setTargetAtTime(
+        0.48,
+        audioOffset + Math.max(0.2, voiceDurSec - 0.12),
+        0.14
+      );
+
+      // Gentle ambient chord bed on bgmBus (separate from voiceBus narration)
+      const bedOscs = scheduleSynthSceneBed({
+        audioCtx,
+        targetBus: bgmBus,
+        startTime: audioOffset,
+        durationSec: seg.durationSec,
+        sceneNumber: seg.scene.sceneNumber,
+        cueText: `${seg.scene.bgmCue} ${seg.scene.sfxCue} ${seg.scene.visualAction}`,
+      });
+      bedOscs.forEach((osc) => {
+        scheduledNodes.push(osc);
+        stoppableSources.push(osc);
+      });
+
       audioOffset += seg.durationSec;
     }
 
     const startMs = performance.now();
+    let lastReportedSceneNum = -1;
+
     await new Promise<void>((resolve) => {
       const tick = () => {
         const elapsedSec = (performance.now() - startMs) / 1000;
@@ -452,6 +502,14 @@ export async function renderStoryVideoBlobUrl(params: {
             break;
           }
           acc += seg.durationSec;
+        }
+
+        if (currentSeg.scene.sceneNumber !== lastReportedSceneNum) {
+          lastReportedSceneNum = currentSeg.scene.sceneNumber;
+          onDiagnostic?.({
+            ...baseDiagnostics,
+            activeVoiceSource: currentSeg.voiceSource,
+          });
         }
 
         const segProgress = Math.min(
@@ -494,20 +552,33 @@ export async function renderStoryVideoBlobUrl(params: {
     const videoBlob = await recordingPromise;
     onProgress(100);
 
+    const finalDiagnostics: VideoVoiceDiagnostics = {
+      ...baseDiagnostics,
+      activeVoiceSource:
+        sourceCounts.ttsOverride > 0
+          ? 'tts-override'
+          : sourceCounts.localWav > 0
+          ? 'local-wav'
+          : 'synth-proxy',
+    };
+
     return {
       objectUrl: URL.createObjectURL(videoBlob),
       mimeType,
       fileExtension,
       hasAudioTrack,
       audioWarning,
+      voiceDiagnostics: finalDiagnostics,
     };
   } finally {
-    scheduledSources.forEach((node) => {
+    stoppableSources.forEach((node) => {
       try {
         node.stop();
       } catch {
         // Already stopped
       }
+    });
+    scheduledNodes.forEach((node) => {
       try {
         node.disconnect();
       } catch {

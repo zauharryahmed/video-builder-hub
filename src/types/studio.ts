@@ -96,6 +96,21 @@ export interface MediaAssetState {
   error?: string;
 }
 
+export type VoiceSourceKind = 'tts-override' | 'local-wav' | 'synth-proxy';
+
+export interface VideoVoiceDiagnostics {
+  voiceBuffersLoaded: number;
+  totalScenes: number;
+  activeVoiceSource: VoiceSourceKind | null;
+  voiceBusGainVerified: boolean;
+  sourceCounts: {
+    ttsOverride: number;
+    localWav: number;
+    synthProxy: number;
+  };
+  sceneSources: Record<number, VoiceSourceKind>;
+}
+
 export interface PresetMediaState {
   sceneVectorFrames: Record<number, string>;
   sceneLocalAudioFallbacks: Record<number, string>;
@@ -108,6 +123,7 @@ export interface PresetMediaState {
     progressPct: number;
     hasAudioTrack?: boolean;
     audioWarning?: string;
+    voiceDiagnostics?: VideoVoiceDiagnostics;
     error?: string;
   };
   renderedComicSheet: {
